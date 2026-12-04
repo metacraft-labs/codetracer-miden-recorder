@@ -42,8 +42,10 @@
 ## dependency: the toolchain floor for the Nim FFI that
 ## ``codetracer_trace_writer_nim``'s ``build.rs`` compiles at cargo
 ## build time (``nim`` + ``nimble`` + ``capnp`` + ``zstd``) is declared
-## in ``uses:``, and cargo does the cross-crate wiring itself. The lock
-## is therefore self-only — no sibling ``deps`` entries.
+## in ``uses:``, and cargo does the cross-crate wiring itself. No
+## sibling is therefore a build dependency; the only sibling ``deps``
+## entries in the lock are the siblings CI clones, which ``pinned:``
+## below declares so the clone actions can resolve them from the lock.
 ##
 ## **Per-test platform gating.** ``just test`` is ``cargo test
 ## --locked`` followed by the CLI-convention shell script — no test
@@ -75,6 +77,18 @@ import repro_dsl_stdlib/packages/sh
 
 package codetracer_miden_recorder:
   defaultToolProvisioning "path"
+
+  # CI clones these siblings beside the checkout (.github/sibling-repos and
+  # the `siblings:` lists in ci-windows-diy.yml and cross-repo-tests.yml),
+  # and the clone actions resolve each one from the committed lock, so the
+  # lock must pin them. No build edge declares them with `uses:`: they are
+  # pinned, not used.
+  pinned:
+    "codetracer"
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "codetracer-vscode-extension"
+    "nix-blockchain-development"
 
   uses:
     # Rust toolchain — declared by version so the tarball-direct
