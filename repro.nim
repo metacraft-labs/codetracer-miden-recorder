@@ -76,6 +76,12 @@
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
 import repro_dsl_stdlib/packages/sh
+# A bare `uses: "chocolatey"` does not load the package's definition: it
+# is not one of the stdlib's bundled selectors. Without this import Windows
+# tarball provisioning finds no realization for it, and path mode looks for
+# an executable named `chocolatey` rather than `choco`. Importing the module
+# gives it its declared pinned tarball (choco 2.4.3).
+import repro_dsl_stdlib/packages/chocolatey
 
 package codetracer_miden_recorder:
   defaultToolProvisioning (when defined(windows): tarball else: path)

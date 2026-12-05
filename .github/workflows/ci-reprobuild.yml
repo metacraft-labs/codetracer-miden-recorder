@@ -90,17 +90,16 @@ jobs:
         # `repro.nim`. Verifies the primary shipping artefact (the
         # recorder binary or extension) materialises through the
         # reprobuild engine identically to `just build`.
-        # The build and test take their tools from the prepared
-        # environment's PATH: the nix dev shell's on Linux/macOS, and on
-        # Windows the tools the dev env's tarball provisioning put there.
-        # `chocolatey` (declared for publish-chocolatey.yml) cannot be
-        # realized by tarball provisioning yet, a known reprobuild defect,
-        # so on Windows it resolves from the runner's PATH.
-        run: dev-exec repro build --tool-provisioning=path
+        # The build and test use the recipe's provisioning default: `path`
+        # on Linux/macOS, where the nix dev shell supplies the tools, and
+        # `tarball` on Windows, where repro realizes the declared
+        # toolchain, Chocolatey included, so the runner needs none
+        # preinstalled.
+        run: dev-exec repro build
 
       - name: repro test
         # Materialises the `test` collection.
-        run: dev-exec repro test --tool-provisioning=path
+        run: dev-exec repro test
 
       - name: just build (cross-check)
         # Re-runs the legacy `just build` path inside the same env so
