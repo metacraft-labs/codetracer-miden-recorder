@@ -90,6 +90,11 @@ jobs:
         # `repro.nim`. Verifies the primary shipping artefact (the
         # recorder binary or extension) materialises through the
         # reprobuild engine identically to `just build`.
+        # The build and test use the recipe's provisioning default: `path`
+        # on Linux/macOS, where the nix dev shell supplies the tools, and
+        # `tarball` on Windows, where repro realizes the declared
+        # toolchain, Chocolatey included, so the runner needs none
+        # preinstalled.
         run: dev-exec repro build
 
       - name: repro test
