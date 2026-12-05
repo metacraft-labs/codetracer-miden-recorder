@@ -59,12 +59,14 @@
 ## per-OS partition to model. The shell verify edge is POSIX-portable
 ## (``bash``) and is likewise unconditional.
 ##
-## **Tool provisioning.** ``defaultToolProvisioning "path"`` matches the
-## canonical Rust-recorder recipes: the nix dev shell puts ``cargo`` /
-## ``rustc`` / ``nim`` / ``nimble`` / ``capnp`` / ``zstd`` /
-## ``miden`` on ``PATH`` (and ``PKG_CONFIG_PATH`` for libzstd +
-## openssl), so the weak-local PATH resolver is the right default.
-## Without it ``repro build`` refuses to run with "typed tool
+## **Tool provisioning.** On Linux/macOS the default is ``path``: the
+## nix dev shell puts ``cargo`` / ``rustc`` / ``nim`` / ``nimble`` /
+## ``capnp`` / ``zstd`` / ``miden`` on ``PATH`` (and ``PKG_CONFIG_PATH``
+## for libzstd + openssl), so the weak-local PATH resolver is the right
+## default. On Windows the default is ``tarball``: activating the dev env
+## realizes the tarball entries the ``uses:`` packages declare, so a
+## runner or developer machine needs no preinstalled toolchain. Without
+## a default ``repro build`` refuses to run with "typed tool
 ## provisioning is required for uses declarations".
 ##
 ## Miden: test corpus is pre-compiled MASM artefacts under
@@ -76,7 +78,7 @@ import repro_dsl_stdlib/foreign_env
 import repro_dsl_stdlib/packages/sh
 
 package codetracer_miden_recorder:
-  defaultToolProvisioning "path"
+  defaultToolProvisioning (when defined(windows): tarball else: path)
 
   # CI clones these siblings beside the checkout (.github/sibling-repos and
   # the `siblings:` lists in ci-windows-diy.yml and cross-repo-tests.yml),
