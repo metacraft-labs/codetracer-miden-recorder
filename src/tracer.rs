@@ -4,9 +4,10 @@
 //! CodeTracer trace events (steps, calls, returns, variables).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use codetracer_trace_types::{EventLogKind, FunctionId, Line, NONE_VALUE, TypeKind, ValueRecord};
+use codetracer_trace_writer_nim::NimTraceWriter;
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use eyre::{Context, Result, eyre};
 use miden_assembly::Assembler;
@@ -23,9 +24,171 @@ use miden_stdlib::StdLibrary;
 use crate::line_counts::{LineCountedPaths, line_counted_writer};
 use crate::source_map::SourceMap;
 
+/// Writer sink supporting both the real `NimTraceWriter` (with native
+/// correlation-marker support) and generic `Box<dyn TraceWriter + Send>` used
+/// by in-memory unit tests.
+enum WriterSink {
+    Nim(NimTraceWriter),
+    Dyn(Box<dyn TraceWriter + Send>),
+}
+
+struct CorrelationMarker<'a> {
+    direction: &'a str,
+    boundary: &'a str,
+    key_value: &'a str,
+    show_value: &'a str,
+    description: &'a str,
+    key_text: &'a str,
+    show_text: &'a str,
+}
+
+impl WriterSink {
+    fn as_writer_mut(&mut self) -> &mut (dyn TraceWriter + Send) {
+        match self {
+            WriterSink::Nim(w) => w,
+            WriterSink::Dyn(w) => &mut **w,
+        }
+    }
+
+    fn mark_correlation(&mut self, marker: &CorrelationMarker<'_>) {
+        if let WriterSink::Nim(w) = self
+            && let Err(e) = w.mark_correlation(
+                marker.direction,
+                marker.boundary,
+                marker.key_value,
+                marker.show_value,
+                marker.description,
+                marker.key_text,
+                marker.show_text,
+            )
+        {
+            eprintln!("warning: mark_correlation failed: {e}");
+        }
+    }
+
+    fn into_boxed(self) -> Box<dyn TraceWriter + Send> {
+        match self {
+            WriterSink::Nim(w) => Box::new(w),
+            WriterSink::Dyn(w) => w,
+        }
+    }
+}
+
+/// Compiler-emitted source-map & variable-name annotations for Rust->Miden
+/// programs compiled into MASM.
+#[derive(Debug, Default)]
+struct SourceAnnotations {
+    /// alias -> canonical file path (e.g. `rs` -> `.../lib.rs`)
+    files: HashMap<String, PathBuf>,
+    /// Optional entry `(path, line)` for `TraceWriter::start`.
+    entry: Option<(PathBuf, u32)>,
+    /// bare proc name -> `(path, decl_line, display_name)`
+    fn_decls: HashMap<String, (PathBuf, u32, String)>,
+    /// `(bare_proc_name, slot_idx)` -> Rust local variable name
+    var_names: HashMap<(String, u32), String>,
+    /// `(bare_proc_name, arg_idx)` -> Rust parameter name
+    arg_names: HashMap<(String, usize), String>,
+    /// 1-based MASM line -> `(target_path, target_line)`
+    line_map: HashMap<u32, (PathBuf, u32)>,
+    /// Optional cross-process correlation recv trigger:
+    /// `(bare_proc_name, boundary, key, show_value, var_name)`
+    corr_recv: Option<(String, String, String, String, String)>,
+}
+
+impl SourceAnnotations {
+    fn parse(source: &str) -> Self {
+        let mut ann = Self::default();
+        // First pass: collect `# @file alias=path`
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("# @file ")
+                && let Some((alias, p)) = rest.trim().split_once('=')
+            {
+                ann.files
+                    .insert(alias.trim().to_string(), PathBuf::from(p.trim()));
+            }
+        }
+        if ann.files.is_empty() {
+            return ann;
+        }
+        // Second pass: collect @entry, @fn, @var, @arg, @corr_recv, and inline `# @src alias:line`
+        for (idx, line) in source.lines().enumerate() {
+            let masm_line = (idx + 1) as u32;
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("# @entry ") {
+                if let Some((alias, lnum)) = rest.trim().split_once(':')
+                    && let (Some(path), Ok(ln)) =
+                        (ann.files.get(alias.trim()), lnum.trim().parse::<u32>())
+                {
+                    ann.entry = Some((path.clone(), ln));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("# @fn ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let proc_name = parts[0].to_string();
+                    let display = parts
+                        .get(2)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| proc_name.clone());
+                    if let Some((alias, lnum)) = parts[1].split_once(':')
+                        && let (Some(path), Ok(ln)) = (ann.files.get(alias), lnum.parse::<u32>())
+                    {
+                        ann.fn_decls.insert(proc_name, (path.clone(), ln, display));
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("# @var ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let proc_name = parts[0].to_string();
+                    if let Some((slot_s, vname)) = parts[1].split_once('=')
+                        && let Ok(slot) = slot_s.parse::<u32>()
+                    {
+                        ann.var_names.insert((proc_name, slot), vname.to_string());
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("# @arg ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let proc_name = parts[0].to_string();
+                    if let Some((idx_s, aname)) = parts[1].split_once('=')
+                        && let Ok(aidx) = idx_s.parse::<usize>()
+                    {
+                        ann.arg_names.insert((proc_name, aidx), aname.to_string());
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("# @corr_recv ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 5 {
+                    ann.corr_recv = Some((
+                        parts[0].to_string(),
+                        parts[1].to_string(),
+                        parts[2].to_string(),
+                        parts[3].to_string(),
+                        parts[4].to_string(),
+                    ));
+                }
+            }
+            if let Some(src_pos) = line.find("# @src ") {
+                let spec = line[src_pos + 7..].trim();
+                let token = spec.split_whitespace().next().unwrap_or("");
+                if let Some((alias, lnum)) = token.split_once(':')
+                    && let (Some(path), Ok(ln)) = (ann.files.get(alias), lnum.parse::<u32>())
+                {
+                    ann.line_map.insert(masm_line, (path.clone(), ln));
+                }
+            }
+        }
+        ann
+    }
+
+    fn is_active(&self) -> bool {
+        !self.files.is_empty()
+    }
+}
+
 /// The main tracer struct that captures Miden VM execution traces.
 pub struct MidenTracer {
-    writer: Box<dyn TraceWriter + Send>,
+    writer: WriterSink,
     /// Miden "felt" type id (registered once).
     felt_type_id: Option<codetracer_trace_types::TypeId>,
     /// Miden "Word" type id -- a 4-felt compound value emitted as
@@ -35,53 +198,58 @@ pub struct MidenTracer {
 
 impl MidenTracer {
     /// Trace a MASM program and write a CodeTracer CTFS trace bundle.
-    ///
-    /// 1. Assembles the MASM source in debug mode.
-    /// 2. Executes with `execute_iter` to step through VM states.
-    /// 3. Emits Step / Call / Return / Variable events.
-    /// 4. Writes a multi-stream `.ct` container file to `out_dir`.
-    ///
-    /// The output format is fixed to CTFS — see
-    /// `Recorder-CLI-Conventions.md` §4 in `codetracer-specs`.  Use
-    /// `ct print` (from `codetracer-trace-format-nim`) for human-readable
-    /// conversion of the produced bundle.
     pub fn trace_program(source_path: &Path, source_code: &str, out_dir: &Path) -> Result<()> {
-        // Initialise output files.
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
 
-        // CTFS multi-stream container — `db-backend` infers the format
-        // from the `.bin` extension.  No JSON / legacy-binary alternative
-        // is exposed.
         let events_path = out_dir.join("trace.bin");
+        let annotations = SourceAnnotations::parse(source_code);
 
-        // The writer states the program file's real line count in
-        // `paths.dat`, so it opens its event streams here: the table can
-        // only be enabled on an open writer, and the file must be registered
-        // before `start` names it. The program file is the only path the
-        // recorder's steps and functions name.
-        let program_str = source_path.to_string_lossy();
+        let program_str = if let Some((ref entry_path, _)) = annotations.entry {
+            entry_path.to_string_lossy().to_string()
+        } else {
+            source_path.to_string_lossy().to_string()
+        };
         let mut writer = line_counted_writer(&program_str, &events_path)?;
-        LineCountedPaths::default().register(&mut writer, source_path, source_code)?;
+        let mut lcp = LineCountedPaths::default();
+        lcp.register(&mut writer, source_path, source_code)?;
+        for path in annotations.files.values() {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                lcp.register(&mut writer, path, &text)?;
+            }
+        }
 
-        Self::trace_program_with_writer(source_path, source_code, Box::new(writer), |_w| Ok(()))?;
+        Self::trace_program_with_sink(source_path, source_code, WriterSink::Nim(writer), |_w| {
+            Ok(())
+        })?;
         Ok(())
     }
 
     /// Trace a MASM program using the provided writer.
-    ///
-    /// The `begin_fn` callback is invoked after writer creation to set up
-    /// output streams (begin_writing_*). For file-backed writers this opens
-    /// the output files; for in-memory test writers it can be a no-op.
-    ///
-    /// After tracing completes, the writer's finish and close methods are
-    /// called automatically.
     pub fn trace_program_with_writer<F>(
         source_path: &Path,
         source_code: &str,
         writer: Box<dyn TraceWriter + Send>,
         begin_fn: F,
     ) -> Result<Box<dyn TraceWriter + Send>>
+    where
+        F: FnOnce(&mut (dyn TraceWriter + Send)) -> Result<()>,
+    {
+        let sink = Self::trace_program_with_sink(
+            source_path,
+            source_code,
+            WriterSink::Dyn(writer),
+            begin_fn,
+        )?;
+        Ok(sink.into_boxed())
+    }
+
+    fn trace_program_with_sink<F>(
+        source_path: &Path,
+        source_code: &str,
+        writer: WriterSink,
+        begin_fn: F,
+    ) -> Result<WriterSink>
     where
         F: FnOnce(&mut (dyn TraceWriter + Send)) -> Result<()>,
     {
@@ -213,6 +381,7 @@ impl MidenTracer {
 
         // -- 3. Build source map for byte-offset -> line mapping ----------------------
         let source_map = SourceMap::from_source(source_path, source_code);
+        let annotations = SourceAnnotations::parse(source_code);
 
         // -- 4. Set up the tracer with the provided writer ----------------------------
         let mut tracer = MidenTracer {
@@ -222,33 +391,40 @@ impl MidenTracer {
         };
 
         // -- 5. Initialise output streams via callback --------------------------------
-        begin_fn(&mut *tracer.writer)?;
+        begin_fn(tracer.writer.as_writer_mut())?;
 
         // -- 6. Start the trace (must be called before registering any types) -----------
-        TraceWriter::start(&mut *tracer.writer, source_path, Line(1));
+        let (start_path, start_line) = if let Some((ref ep, el)) = annotations.entry {
+            (ep.as_path(), Line(el as i64))
+        } else {
+            (source_path, Line(1))
+        };
+        TraceWriter::start(tracer.writer.as_writer_mut(), start_path, start_line);
 
         // Register the "felt" type (after start, so that "None" gets TypeId(0)).
-        let felt_type_id = TraceWriter::ensure_type_id(&mut *tracer.writer, TypeKind::Int, "felt");
+        let felt_type_id =
+            TraceWriter::ensure_type_id(tracer.writer.as_writer_mut(), TypeKind::Int, "felt");
         tracer.felt_type_id = Some(felt_type_id);
 
         // Register the "Word" type -- the canonical 4-felt Miden
         // compound value surfaced after every `mem_loadw` /
-        // `loc_loadw`.  Registering eagerly (alongside `felt`)
-        // keeps the type table compact and the type id stable
-        // across all recorded programs.
-        let word_type_id = TraceWriter::ensure_type_id(&mut *tracer.writer, TypeKind::Seq, "Word");
+        // `loc_loadw`.
+        let word_type_id =
+            TraceWriter::ensure_type_id(tracer.writer.as_writer_mut(), TypeKind::Seq, "Word");
         tracer.word_type_id = Some(word_type_id);
 
         // -- 7. Walk VM states --------------------------------------------------------
-        tracer.process_vm_states(vm_state_iter, &source_map, source_path)?;
+        tracer.process_vm_states(vm_state_iter, &source_map, source_path, &annotations)?;
 
         // -- 8. Finish writing --------------------------------------------------------
-        TraceWriter::finish_writing_trace_events(&mut *tracer.writer).map_err(|e| eyre!("{e}"))?;
+        TraceWriter::finish_writing_trace_events(tracer.writer.as_writer_mut())
+            .map_err(|e| eyre!("{e}"))?;
         tracer
             .writer
+            .as_writer_mut()
             .write_meta_dat("codetracer-miden-recorder")
             .map_err(|e| eyre!("{e}"))?;
-        TraceWriter::close(&mut *tracer.writer).map_err(|e| eyre!("{e}"))?;
+        TraceWriter::close(tracer.writer.as_writer_mut()).map_err(|e| eyre!("{e}"))?;
 
         Ok(tracer.writer)
     }
@@ -259,39 +435,40 @@ impl MidenTracer {
         vm_state_iter: miden_processor::VmStateIterator,
         source_map: &SourceMap,
         source_path: &Path,
+        annotations: &SourceAnnotations,
     ) -> Result<()> {
         let felt_type_id = self.felt_type_id.unwrap();
         let word_type_id = self.word_type_id.unwrap();
 
         // Parse num_locals for each procedure from the MASM source.
         let proc_locals = parse_proc_locals(source_map.source_code());
-        // Parse the static call graph so we can disambiguate "deeper
-        // call" from "sibling-after-return" at runtime — see
-        // `parse_call_graph`'s docs.
         let call_graph = parse_call_graph(source_map.source_code());
         let parent_map = build_parent_map(&call_graph);
 
-        // Pre-register every declared procedure in the function table.
-        // The runtime context-name observation only surfaces procedures
-        // whose body is actually executed at an asmop boundary; the
-        // assembler may inline thin wrappers (e.g. `proc.compute.0 {
-        // exec.outer }`) so their bodies share the inlined callee's
-        // context name.  Without this static-decl pass, those inlined
-        // procedures are silently dropped from the functions table —
-        // see `test_nested_calls_full_chain_registered`.  We use the
-        // same `#exec::` prefix the runtime would assign so the
-        // function lookups stay consistent.
         let mut function_ids: HashMap<String, FunctionId> = HashMap::new();
         for proc_name in proc_locals.keys() {
             let prefixed = format!("#exec::{}", proc_name);
-            let fid =
-                TraceWriter::ensure_function_id(&mut *self.writer, &prefixed, source_path, Line(1));
+            let (fn_path, fn_line, fn_display) =
+                if let Some((p, ln, disp)) = annotations.fn_decls.get(proc_name) {
+                    (p.as_path(), Line(*ln as i64), disp.as_str())
+                } else {
+                    (source_path, Line(1), prefixed.as_str())
+                };
+            let fid = TraceWriter::ensure_function_id(
+                self.writer.as_writer_mut(),
+                fn_display,
+                fn_path,
+                fn_line,
+            );
             function_ids.insert(prefixed, fid);
         }
 
         // Tracking state between iterations.
-        let mut prev_line: Option<u32> = None;
+        let mut prev_loc: Option<(PathBuf, u32)> = None;
         let mut prev_context_name: Option<String> = None;
+        let mut current_bare_proc: String = String::new();
+        let mut current_is_rust: bool = false;
+        let mut corr_emitted: bool = false;
         // The op_str that started the most recent step we emitted.  When
         // execution stays on the same line but revisits this op_str
         // AFTER having moved past it (saw a different op since the
@@ -485,11 +662,13 @@ impl MidenTracer {
             {
                 active_locals.insert(slot);
                 emit_active_locals(
-                    &mut *self.writer,
+                    self.writer.as_writer_mut(),
                     &state,
                     &active_locals,
                     current_num_locals,
                     felt_type_id,
+                    &current_bare_proc,
+                    annotations,
                 );
             }
 
@@ -501,14 +680,16 @@ impl MidenTracer {
                 for i in 0..d {
                     let v = state.stack[i].as_int() as i64;
                     last_completed_stack.push(v);
-                    TraceWriter::register_variable_with_full_value(
-                        &mut *self.writer,
-                        &format!("stack[{i}]"),
-                        ValueRecord::Int {
-                            i: v,
-                            type_id: felt_type_id,
-                        },
-                    );
+                    if !current_is_rust {
+                        TraceWriter::register_variable_with_full_value(
+                            self.writer.as_writer_mut(),
+                            &format!("stack[{i}]"),
+                            ValueRecord::Int {
+                                i: v,
+                                type_id: felt_type_id,
+                            },
+                        );
+                    }
                 }
                 last_stack_top = last_completed_stack.first().copied();
             }
@@ -521,9 +702,10 @@ impl MidenTracer {
             let asm_ref: &miden_processor::AssemblyOp = asmop.as_ref();
             let op_str = asmop.op();
             let context_name = asmop.context_name().to_string();
+            let bare_ctx = bare_proc_name(&context_name).to_string();
 
             // -- Resolve source location -------------------------------------------------
-            let line = if let Some(loc) = asm_ref.location() {
+            let masm_line = if let Some(loc) = asm_ref.location() {
                 let start_byte: u32 = loc.start.into();
                 source_map.byte_to_line(start_byte)
             } else {
@@ -531,40 +713,43 @@ impl MidenTracer {
                 continue;
             };
 
+            let (step_path, step_line): (PathBuf, u32) =
+                if let Some((mapped_path, mapped_line)) = annotations.line_map.get(&masm_line) {
+                    (mapped_path.clone(), *mapped_line)
+                } else if annotations.is_active() {
+                    // When source-map annotations are active, skip unmapped prologue/wiring ops
+                    // that belong to synthetic glue outside mapped Rust/MASM source lines.
+                    if let Some((fn_path, fn_line, _)) = annotations.fn_decls.get(&bare_ctx) {
+                        (fn_path.clone(), *fn_line)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    (source_path.to_path_buf(), masm_line)
+                };
+            let step_is_rust = step_path.extension().and_then(|e| e.to_str()) == Some("rs");
+
             // -- Call / Return detection via context_name changes ------------------------
             if prev_context_name.as_deref() != Some(&context_name) {
                 let depth_before = context_stack.len();
-                // Register the newly-observed procedure in the function
-                // table unconditionally — every procedure that surfaces
-                // as a `context_name` (including the very first one,
-                // which has `prev_context_name == None`) must appear in
-                // the trace's `functions` table.  Cross-recorder
-                // convention: PHP / Move / Cardano / Cairo all register
-                // every entered procedure regardless of whether the
-                // recorder also emits a `call_entry` for it.  Without
-                // this hook the first procedure observed (the entry
-                // point of the program, e.g. `mem_writer` when `begin`
-                // does `exec.mem_writer ...`) was silently dropped from
-                // the function table because the call/return-detection
-                // branch below only fires on a transition from a
-                // *known* previous context.
-                //
-                // The cache deduplicates by `context_name`: the Nim
-                // FFI's `ensure_function_id` keys on (name, path, line),
-                // so calling it from a *different* asmop line for the
-                // same procedure would otherwise mint a fresh,
-                // non-interned function id (a writer-level quirk that
-                // also bites the inner call-emitting branch below if
-                // the same procedure is re-entered from a different
-                // asmop boundary).
                 let new_fn_id = if let Some(&existing) = function_ids.get(&context_name) {
                     existing
                 } else {
+                    let (fn_path, fn_line, fn_display) =
+                        if let Some((p, ln, disp)) = annotations.fn_decls.get(&bare_ctx) {
+                            (p.as_path(), Line(*ln as i64), disp.as_str())
+                        } else {
+                            (
+                                step_path.as_path(),
+                                Line(step_line as i64),
+                                context_name.as_str(),
+                            )
+                        };
                     let fid = TraceWriter::ensure_function_id(
-                        &mut *self.writer,
-                        &context_name,
-                        source_path,
-                        Line(line as i64),
+                        self.writer.as_writer_mut(),
+                        fn_display,
+                        fn_path,
+                        fn_line,
                     );
                     function_ids.insert(context_name.clone(), fid);
                     fid
@@ -573,93 +758,33 @@ impl MidenTracer {
                 if prev_context_name.is_none() {
                     let bare = bare_proc_name(&context_name);
                     if bare == "#main" {
-                        // Synthesise an explicit `register_call` for
-                        // the implicit `#main` (the begin-block) when
-                        // it is the first observed context.  Without
-                        // this, the LIFO exit ordering test cannot
-                        // satisfy the "outermost-closed-last"
-                        // invariant — `#main` would never appear on
-                        // the writer's call stack, so the
-                        // end-of-trace drain would close child
-                        // procedures (drained from `context_stack`)
-                        // instead of #main.  The complement is the
-                        // explicit `register_return` for `#main` at
-                        // end-of-trace below; together they encode
-                        // `#main` as a real outermost call frame.
-                        // See `test_control_flow_call_exit_strict_lifo`.
-                        TraceWriter::register_call(&mut *self.writer, new_fn_id, vec![]);
+                        TraceWriter::register_call(self.writer.as_writer_mut(), new_fn_id, vec![]);
                         synthesised_main_call = true;
-                    } else if let Some(chain) = chain_from_main(&parent_map, bare) {
-                        // The first observed context is buried under a
-                        // chain of inlined wrappers (`compute → outer →
-                        // middle → inner` where the assembler skipped
-                        // every transition above `inner`).  Synthesise
-                        // a `register_call` for every ancestor in the
-                        // chain (excluding the implicit `#main`
-                        // toplevel) so the inlined wrappers surface as
-                        // call frames at runtime.  `context_stack`
-                        // gets the chain's intermediate callers (so
-                        // the natural `register_return` flow when
-                        // execution unwinds back through `middle →
-                        // outer → ...` matches the synthesised
-                        // depths).  See
-                        // `test_nested_calls_full_chain_registered`.
-                        if chain.len() > 2 {
-                            // Skip first (`#main`) and last (already
-                            // emitted by the natural-call path below
-                            // via `new_fn_id` register_call …
-                            // actually no — we need to register the
-                            // entire chain here including the leaf,
-                            // because the `if let Some(ref prev_ctx)`
-                            // branch below is gated on a non-None
-                            // prev_context_name).  So we emit a call
-                            // for `#main`'s child through to the leaf
-                            // (inclusive); the recorder's state only
-                            // tracks depth via context_stack so the
-                            // intermediate callers (everything except
-                            // the leaf) get pushed.
-                            for ancestor in &chain[1..chain.len() - 1] {
-                                let prefixed = format!("#exec::{}", ancestor);
-                                let fid =
-                                    function_ids.get(&prefixed).copied().unwrap_or_else(|| {
-                                        let f = TraceWriter::ensure_function_id(
-                                            &mut *self.writer,
-                                            &prefixed,
-                                            source_path,
-                                            Line(line as i64),
-                                        );
-                                        function_ids.insert(prefixed.clone(), f);
-                                        f
-                                    });
-                                TraceWriter::register_call(&mut *self.writer, fid, vec![]);
-                                context_stack.push(prefixed);
-                            }
-                            // Finally register the call for the leaf
-                            // (the actually-observed first context).
-                            TraceWriter::register_call(&mut *self.writer, new_fn_id, vec![]);
-                            synthesised_chain_leaf = true;
+                    } else if let Some(chain) = chain_from_main(&parent_map, bare)
+                        && chain.len() > 2
+                    {
+                        for ancestor in &chain[1..chain.len() - 1] {
+                            let prefixed = format!("#exec::{}", ancestor);
+                            let fid = function_ids.get(&prefixed).copied().unwrap_or_else(|| {
+                                let f = TraceWriter::ensure_function_id(
+                                    self.writer.as_writer_mut(),
+                                    &prefixed,
+                                    step_path.as_path(),
+                                    Line(step_line as i64),
+                                );
+                                function_ids.insert(prefixed.clone(), f);
+                                f
+                            });
+                            TraceWriter::register_call(self.writer.as_writer_mut(), fid, vec![]);
+                            context_stack.push(prefixed);
                         }
+                        TraceWriter::register_call(self.writer.as_writer_mut(), new_fn_id, vec![]);
+                        synthesised_chain_leaf = true;
                     }
                 }
                 if let Some(ref prev_ctx) = prev_context_name {
-                    // Check if we are returning to a previous context.
                     if context_stack.last().map(|s| s.as_str()) == Some(&context_name) {
-                        // Returning from prev_ctx back to the context on top of stack.
                         context_stack.pop();
-                        // Re-observe the callee's operand-stack result FROM
-                        // THE CALLER'S FRAME at the call->return transition
-                        // boundary.  Miden has no return registers: a called
-                        // procedure leaves its result at `stack[0]` on the
-                        // shared operand stack (the top 16 elements are
-                        // restored to the caller across the `call`/`syscall`/
-                        // `dyncall` boundary -- see Miden's
-                        // `execution_contexts.md`).  `last_stack_top` holds
-                        // the callee's final after-state `stack[0]` captured
-                        // at the end of its last processed asmop (the caller's
-                        // current asmop has not updated it yet).  Attaching it
-                        // as the return value surfaces the caller seeing the
-                        // returned value even when the caller's next op
-                        // consumes it (`drop`, the next `push`).
                         let ret_val = match last_stack_top {
                             Some(i) => ValueRecord::Int {
                                 i,
@@ -667,71 +792,17 @@ impl MidenTracer {
                             },
                             None => NONE_VALUE,
                         };
-                        TraceWriter::register_return(&mut *self.writer, ret_val);
+                        TraceWriter::register_return(self.writer.as_writer_mut(), ret_val);
                     } else if synthesised_chain_leaf
                         && bare_proc_name(&context_name) == "#main"
                         && !context_stack.iter().any(|c| bare_proc_name(c) == "#main")
                     {
-                        // Inlined-chain end-of-trace: the begin-block
-                        // (`#main`) only surfaces for the cleanup
-                        // `drop drop drop` after the deepest call
-                        // chain unwinds.  Drain every still-open
-                        // synthesised frame (each pop on
-                        // `context_stack` matches a `register_return`
-                        // that closes the writer's current top), plus
-                        // one extra return for the outermost
-                        // synthesised caller (the entry on
-                        // `context_stack` we just popped maps to the
-                        // writer frame BELOW our current top — see
-                        // the trace in
-                        // `test_nested_calls_full_chain_registered`).
-                        // Do NOT register a `call_entry` for `#main`
-                        // here: it is the implicit toplevel and the
-                        // expected 4-call chain already accounts for
-                        // every distinct frame.
                         while context_stack.pop().is_some() {
-                            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                            TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
                         }
-                        // Close the leaf (the outermost synthesised
-                        // caller is now the writer's top).  We rely on
-                        // the unconditional `register_return` at end-
-                        // of-trace below to close the toplevel.
-                        TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
-                        // Mark the synthesised leaf as already closed
-                        // so the end-of-trace cleanup doesn't double-
-                        // emit a return for it.
+                        TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
                         synthesised_chain_leaf = false;
                     } else {
-                        // Disambiguate: is this a deeper call into `ctx`,
-                        // or a sibling transition where `prev` returned
-                        // and the same parent now invoked `ctx`?  We can
-                        // tell only when the call stack's top (the
-                        // current caller) is known via static MASM
-                        // parsing to invoke BOTH `prev` and `ctx` — in
-                        // that case the assembler skipped the implicit
-                        // return-to-parent boundary, so emit the missing
-                        // `register_return` for `prev` before opening
-                        // `ctx`.  This keeps `call_exit` ordering strict
-                        // LIFO (innermost first) for sequences like
-                        // `begin exec.A exec.B end` rather than draining
-                        // every sibling in reverse-callKey order at
-                        // end-of-trace.  See
-                        // `test_control_flow_call_exit_strict_lifo`.
-                        //
-                        // The fallback branch (push `prev`, open `ctx`)
-                        // handles genuinely deeper calls whose
-                        // intermediate frames the assembler inlined —
-                        // see `test_nested_calls_test_via_ct_print_full`
-                        // where `compute → outer → middle → inner`
-                        // surfaces only as the deepest context.
-                        //
-                        // When `prev` itself invokes `ctx`, the transition
-                        // is that call, even if the caller also invokes
-                        // both: `nested_outer` calling `conditional_branch`
-                        // from a `begin` block that calls each of them is
-                        // a deeper call, and treating it as a sibling
-                        // would re-enter `nested_outer` as a fresh frame
-                        // when `conditional_branch` returns.
                         let caller_invokes_both = context_stack
                             .last()
                             .and_then(|caller| call_graph.get(bare_proc_name(caller)))
@@ -745,7 +816,6 @@ impl MidenTracer {
                             .is_some_and(|callees| callees.contains(bare_proc_name(&context_name)));
 
                         if caller_invokes_both && !prev_invokes_ctx {
-                            // Sibling: close the previous call first.
                             let sib_ret = match last_stack_top {
                                 Some(v) => ValueRecord::Int {
                                     i: v,
@@ -753,79 +823,41 @@ impl MidenTracer {
                                 },
                                 None => NONE_VALUE,
                             };
-                            TraceWriter::register_return(&mut *self.writer, sib_ret);
-                            // Stage call args from the pre-call operand stack.
-                            if !last_completed_stack.is_empty() {
-                                for (i, &int_val) in last_completed_stack.iter().enumerate() {
-                                    let value = ValueRecord::Int {
-                                        i: int_val,
-                                        type_id: felt_type_id,
-                                    };
-                                    let _ = TraceWriter::arg(
-                                        &mut *self.writer,
-                                        &format!("s{i}"),
-                                        value,
-                                    );
-                                }
-                            } else {
-                                let arg_depth = state.stack.len().min(4);
-                                for i in 0..arg_depth {
-                                    let int_val = state.stack[i].as_int() as i64;
-                                    let value = ValueRecord::Int {
-                                        i: int_val,
-                                        type_id: felt_type_id,
-                                    };
-                                    let _ = TraceWriter::arg(
-                                        &mut *self.writer,
-                                        &format!("s{i}"),
-                                        value,
-                                    );
-                                }
-                            }
-                            TraceWriter::register_call(&mut *self.writer, new_fn_id, vec![]);
+                            TraceWriter::register_return(self.writer.as_writer_mut(), sib_ret);
+                            stage_call_args(
+                                self.writer.as_writer_mut(),
+                                &last_completed_stack,
+                                &state,
+                                felt_type_id,
+                                &bare_ctx,
+                                annotations,
+                            );
+                            TraceWriter::register_call(
+                                self.writer.as_writer_mut(),
+                                new_fn_id,
+                                vec![],
+                            );
                         } else {
-                            // Entering a new context (call).
                             context_stack.push(prev_ctx.clone());
-
-                            if !last_completed_stack.is_empty() {
-                                for (i, &int_val) in last_completed_stack.iter().enumerate() {
-                                    let value = ValueRecord::Int {
-                                        i: int_val,
-                                        type_id: felt_type_id,
-                                    };
-                                    let _ = TraceWriter::arg(
-                                        &mut *self.writer,
-                                        &format!("s{i}"),
-                                        value,
-                                    );
-                                }
-                            } else {
-                                let arg_depth = state.stack.len().min(4);
-                                for i in 0..arg_depth {
-                                    let int_val = state.stack[i].as_int() as i64;
-                                    let value = ValueRecord::Int {
-                                        i: int_val,
-                                        type_id: felt_type_id,
-                                    };
-                                    let _ = TraceWriter::arg(
-                                        &mut *self.writer,
-                                        &format!("s{i}"),
-                                        value,
-                                    );
-                                }
-                            }
-
-                            TraceWriter::register_call(&mut *self.writer, new_fn_id, vec![]);
+                            stage_call_args(
+                                self.writer.as_writer_mut(),
+                                &last_completed_stack,
+                                &state,
+                                felt_type_id,
+                                &bare_ctx,
+                                annotations,
+                            );
+                            TraceWriter::register_call(
+                                self.writer.as_writer_mut(),
+                                new_fn_id,
+                                vec![],
+                            );
                         }
                     }
                 }
-                // Update num_locals for the new context.
-                // The context_name from Miden may be prefixed (e.g. "#exec::compute"),
-                // so we try the full name first, then the last segment.
                 current_num_locals = proc_locals
                     .get(&context_name)
                     .or_else(|| {
-                        // Extract the last segment after "::" or after "#exec::", etc.
                         context_name
                             .rsplit("::")
                             .next()
@@ -833,8 +865,6 @@ impl MidenTracer {
                     })
                     .copied()
                     .unwrap_or(0);
-                // Returning to a caller restores the slots it had
-                // written; entering a new frame starts with none.
                 let depth_after = context_stack.len();
                 if caller_locals.len() <= depth_before {
                     caller_locals.resize_with(depth_before + 1, BTreeSet::new);
@@ -845,36 +875,45 @@ impl MidenTracer {
                 }
                 caller_locals.truncate(depth_after);
                 prev_context_name = Some(context_name.clone());
+                current_bare_proc = bare_ctx.clone();
+                current_is_rust = step_is_rust;
             }
 
             // -- Emit step on line change OR loop-iteration restart ---------------------
-            // A `repeat.N` body whose instructions all live on the same
-            // source line revisits the FIRST op of that line on every
-            // iteration.  Detecting `op_str == step_first_op` while
-            // `line == prev_line` AND `step_moved_past_first` is the
-            // recorder's only signal that a backwards branch fired
-            // without crossing a line boundary — emit a step so the
-            // per-iteration step count matches the dynamic loop trip
-            // count.  The `moved_past_first` guard avoids false-firing
-            // on legitimate single-line bodies where the same op
-            // appears twice in a row (e.g. `add add` on one line).
-            // See `test_control_flow_repeat_emits_step_per_iteration`.
-            let line_changed = prev_line != Some(line);
+            let cur_loc = (step_path.clone(), step_line);
+            let loc_changed = prev_loc.as_ref() != Some(&cur_loc);
             let iteration_wrap =
-                !line_changed && step_moved_past_first && step_first_op.as_deref() == Some(op_str);
-            if line_changed || iteration_wrap {
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(line as i64));
-                prev_line = Some(line);
+                !loc_changed && step_moved_past_first && step_first_op.as_deref() == Some(op_str);
+            if loc_changed || iteration_wrap {
+                TraceWriter::register_step(
+                    self.writer.as_writer_mut(),
+                    step_path.as_path(),
+                    Line(step_line as i64),
+                );
+                prev_loc = Some(cur_loc);
                 step_first_op = Some(op_str.to_string());
                 step_moved_past_first = false;
+                if !corr_emitted
+                    && let Some((ref proc_t, ref boundary, ref key, ref show_val, ref var_name)) =
+                        annotations.corr_recv
+                    && proc_t == &bare_ctx
+                {
+                    self.writer.mark_correlation(&CorrelationMarker {
+                        direction: "recv",
+                        boundary,
+                        key_value: key,
+                        show_value: show_val,
+                        description: "",
+                        key_text: key,
+                        show_text: var_name,
+                    });
+                    corr_emitted = true;
+                }
             } else if step_first_op.as_deref() != Some(op_str) {
                 step_moved_past_first = true;
             }
 
             // -- Emit stack top values as variables --------------------------------------
-            // Only emit stack[0..4] on single-cycle ops here; multi-cycle ops
-            // emit their post-op stack on their final cycle (above) so internal
-            // micro-ops like `loc_store`'s fmp offset never pollute the trace.
             if is_last_cycle {
                 let stack_depth = state.stack.len().min(4);
                 last_completed_stack.clear();
@@ -882,45 +921,22 @@ impl MidenTracer {
                     let felt_val = state.stack[i];
                     let int_val = felt_val.as_int() as i64;
                     last_completed_stack.push(int_val);
-                    let name = format!("stack[{}]", i);
-                    let value = ValueRecord::Int {
-                        i: int_val,
-                        type_id: felt_type_id,
-                    };
-                    TraceWriter::register_variable_with_full_value(&mut *self.writer, &name, value);
+                    if !step_is_rust {
+                        let name = format!("stack[{}]", i);
+                        let value = ValueRecord::Int {
+                            i: int_val,
+                            type_id: felt_type_id,
+                        };
+                        TraceWriter::register_variable_with_full_value(
+                            self.writer.as_writer_mut(),
+                            &name,
+                            value,
+                        );
+                    }
                 }
                 last_stack_top = last_completed_stack.first().copied();
             }
 
-            // -- Emit Word value at a mem_loadw / loc_loadw -------------------------------
-            // The recorder normally observes VM state at
-            // cycle_idx == 1 of each asmop.  For a single-cycle
-            // word load (`mem_loadw`, 1 cycle) cycle_idx == 1 IS
-            // num_cycles, so the post-load state is visible
-            // directly via `state.stack`.  For a multi-cycle
-            // word load (`loc_loadw`, 3 cycles) we captured the
-            // post-load word above when iterating through the
-            // ordinarily-skipped cycles; emit it here at the
-            // current asmop boundary (which is the SAME asmop
-            // that issued the load -- pending_word and op_str
-            // align on the same step boundary).
-            //
-            // Either path yields a `ValueRecord::Sequence` typed
-            // against the eagerly-registered `Word` type so the
-            // canonical Miden compound value is preserved (precondition
-            // for hash digest typing and Word-aware GUI rendering).
-            // See `memory_word_ops_test.masm` and
-            // `local_word_ops_test.masm`.
-            // Drain the pending word first (set by a multi-cycle
-            // word load whose post-load state landed on a
-            // cycle_idx > 1 above).  If no pending word is set
-            // and the CURRENT asmop is a single-cycle word load
-            // (`mem_loadw` is 1 cycle, so cycle_idx==1 IS the
-            // post-load state), use the live `state.stack`.  We
-            // do NOT fall back to the live stack for multi-cycle
-            // word loads because at cycle_idx==1 the load has not
-            // yet completed; the pending_word path will surface
-            // the correct value on the next asmop's boundary.
             let word_to_emit: Option<Vec<i64>> = if let Some(w) = pending_word.take() {
                 Some(w)
             } else if is_word_load(op_str) && asmop.num_cycles() == 1 && state.stack.len() >= 4 {
@@ -942,24 +958,16 @@ impl MidenTracer {
                     type_id: word_type_id,
                 };
                 TraceWriter::register_variable_with_full_value(
-                    &mut *self.writer,
+                    self.writer.as_writer_mut(),
                     "word",
                     word_value,
                 );
             }
 
             // -- Drain pending advice-tape read ------------------------------------------
-            // Captured at the LAST cycle of the issuing
-            // `adv_push.N` / `adv_loadw` op above; we emit it here
-            // at the next cycle_idx == 1 boundary so the io_event
-            // is anchored to the FOLLOWING asmop's step (mirrors
-            // the `pending_word` drain).  The event surfaces under
-            // `EventLogKind::Read` (the closest existing semantic
-            // for a tape read) with the canonical
-            // `advice_read kind=... values=[...]` content payload.
             if let Some(content) = pending_advice_read.take() {
                 TraceWriter::register_special_event(
-                    &mut *self.writer,
+                    self.writer.as_writer_mut(),
                     EventLogKind::Read,
                     "advice_read",
                     &content,
@@ -967,85 +975,105 @@ impl MidenTracer {
             }
 
             // -- Emit local memory slot values -------------------------------------------
-            // Each slot written so far, as it stands before this asmop runs.
             emit_active_locals(
-                &mut *self.writer,
+                self.writer.as_writer_mut(),
                 &state,
                 &active_locals,
                 current_num_locals,
                 felt_type_id,
+                &current_bare_proc,
+                annotations,
             );
-            // A one-cycle `loc_store.N` has already written its slot in
-            // this state.
             if asmop.num_cycles() == 1
                 && let Some(slot) = parse_loc_store(op_str)
             {
                 active_locals.insert(slot);
                 emit_active_locals(
-                    &mut *self.writer,
+                    self.writer.as_writer_mut(),
                     &state,
                     &active_locals,
                     current_num_locals,
                     felt_type_id,
+                    &current_bare_proc,
+                    annotations,
                 );
             }
         }
 
-        // If the VM iterator surfaced an execution error, route it through
-        // the structured error channel before draining the call stack so
-        // the partial trace finalises with the failure recorded. Same
-        // pattern as Cairo 1.50 CairoPanic, Cardano 1.48 AikenUplcEvalError,
-        // Fuel 1.53 Panic/Revert and PolkaVM 1.55 Trap/Segfault.
         if let Some(ref message) = vm_error {
             eprintln!("Miden VM execution error: {message}");
             TraceWriter::register_special_event(
-                &mut *self.writer,
+                self.writer.as_writer_mut(),
                 EventLogKind::Error,
                 "miden_vm_error",
                 message,
             );
         }
 
-        // If we are still inside nested contexts, emit returns for them.
         while context_stack.pop().is_some() {
-            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+            TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
         }
 
-        // If the recorder synthesised an explicit `register_call(#main)`
-        // at first-observation, close it now — its complement (see the
-        // call-detection block above).  This must precede the
-        // close-the-toplevel-frame return below so the writer's call
-        // stack drains in the right order.
         if synthesised_main_call {
-            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+            TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
         }
-        // Same for the inlined-chain leaf: close it so the writer's
-        // call/return event count stays balanced.
         if synthesised_chain_leaf {
-            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+            TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
         }
 
-        // Emit the Return that closes the <toplevel> Call opened by start().
-        // This must be unconditional: even if no VM states produced assembly
-        // ops (empty program), the toplevel Call still needs to be closed.
-        // Without it the db-backend crashes when step-over tries to find
-        // the end of depth 0.
-        TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+        TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
 
         Ok(())
     }
 }
 
+fn stage_call_args(
+    writer: &mut dyn TraceWriter,
+    last_completed_stack: &[i64],
+    state: &VmState,
+    felt_type_id: codetracer_trace_types::TypeId,
+    bare_proc: &str,
+    annotations: &SourceAnnotations,
+) {
+    let vals: Vec<i64> = if !last_completed_stack.is_empty() {
+        last_completed_stack.to_vec()
+    } else {
+        let arg_depth = state.stack.len().min(4);
+        (0..arg_depth)
+            .map(|i| state.stack[i].as_int() as i64)
+            .collect()
+    };
+    let has_named_args = (0..4).any(|i| {
+        annotations
+            .arg_names
+            .contains_key(&(bare_proc.to_string(), i))
+    });
+    for (i, &int_val) in vals.iter().enumerate() {
+        let name = if let Some(aname) = annotations.arg_names.get(&(bare_proc.to_string(), i)) {
+            aname.clone()
+        } else if has_named_args {
+            continue;
+        } else {
+            format!("s{i}")
+        };
+        let value = ValueRecord::Int {
+            i: int_val,
+            type_id: felt_type_id,
+        };
+        let _ = TraceWriter::arg(writer, &name, value);
+    }
+}
+
 /// Parse `loc_store.N` from an op string, returning the slot number N.
-/// Register `local[N]` for every written slot of the current frame,
-/// read from `state`'s memory. In Miden, local slot N of a procedure
-/// declaring `num_locals` slots is at address `fmp - (num_locals - N)`.
+/// Register `local[N]` (or mapped Rust variable name) for every written slot.
 fn emit_active_locals(
     writer: &mut dyn TraceWriter,
     state: &VmState,
     active_locals: &BTreeSet<u32>,
     num_locals: u16,
     felt_type_id: codetracer_trace_types::TypeId,
+    bare_proc: &str,
+    annotations: &SourceAnnotations,
 ) {
     if active_locals.is_empty() || num_locals == 0 {
         return;
@@ -1062,11 +1090,12 @@ fn emit_active_locals(
                 i: felt_val.as_int() as i64,
                 type_id: felt_type_id,
             };
-            TraceWriter::register_variable_with_full_value(
-                writer,
-                &format!("local[{slot}]"),
-                value,
-            );
+            let var_name = annotations
+                .var_names
+                .get(&(bare_proc.to_string(), slot))
+                .cloned()
+                .unwrap_or_else(|| format!("local[{slot}]"));
+            TraceWriter::register_variable_with_full_value(writer, &var_name, value);
         }
     }
 }
@@ -1652,5 +1681,62 @@ mod tests {
         assert_eq!(parse_loc_store("loc_load.0"), None);
         assert_eq!(parse_loc_store("push.10"), None);
         assert_eq!(parse_loc_store("add"), None);
+    }
+
+    #[test]
+    fn test_source_annotations_parse_empty_without_file_directives() {
+        let ann = SourceAnnotations::parse("begin\n  push.1\n  push.2\n  add\nend\n");
+        assert!(!ann.is_active());
+        assert!(ann.entry.is_none());
+        assert!(ann.fn_decls.is_empty());
+        assert!(ann.line_map.is_empty());
+    }
+
+    #[test]
+    fn test_source_annotations_parse_directives_and_inline_src() {
+        let src = "\
+# @file rs=/app/src/lib.rs
+# @entry rs:12
+# @fn compute rs:20 crate::compute
+# @arg compute 0=amount
+# @var compute 1=fee
+# @corr_recv compute rpc tx-1 42 amount
+proc.compute.2
+  loc_store.1 # @src rs:24
+end
+";
+        let ann = SourceAnnotations::parse(src);
+        assert!(ann.is_active());
+        assert_eq!(ann.entry, Some((PathBuf::from("/app/src/lib.rs"), 12)));
+        assert_eq!(
+            ann.fn_decls.get("compute"),
+            Some(&(
+                PathBuf::from("/app/src/lib.rs"),
+                20,
+                "crate::compute".to_string()
+            ))
+        );
+        assert_eq!(
+            ann.arg_names.get(&("compute".to_string(), 0)),
+            Some(&"amount".to_string())
+        );
+        assert_eq!(
+            ann.var_names.get(&("compute".to_string(), 1)),
+            Some(&"fee".to_string())
+        );
+        assert_eq!(
+            ann.corr_recv,
+            Some((
+                "compute".to_string(),
+                "rpc".to_string(),
+                "tx-1".to_string(),
+                "42".to_string(),
+                "amount".to_string()
+            ))
+        );
+        assert_eq!(
+            ann.line_map.get(&8),
+            Some(&(PathBuf::from("/app/src/lib.rs"), 24))
+        );
     }
 }
