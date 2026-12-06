@@ -543,44 +543,32 @@ fn test_recorded_trace_via_ct_print_json() {
         (
             "::fibonacci",
             0,
-            &[("s0", 0), ("s1", 10), ("s2", 0), ("s3", 0)],
+            &[("s0", 10), ("s1", 0), ("s2", 0), ("s3", 0)],
         ),
         (
             "::factorial",
             0,
-            &[("s0", 0), ("s1", 7), ("s2", 55), ("s3", 0)],
+            &[("s0", 7), ("s1", 55), ("s2", 0), ("s3", 0)],
         ),
         (
             "::max_of_three",
             0,
-            &[("s0", 42), ("s1", 23), ("s2", 42), ("s3", 15)],
+            &[("s0", 23), ("s1", 42), ("s2", 15), ("s3", 5040)],
         ),
         (
             "::array_sum",
             0,
-            &[("s0", 100), ("s1", 15), ("s2", 5040), ("s3", 55)],
+            &[("s0", 15), ("s1", 5040), ("s2", 55), ("s3", 0)],
         ),
-        // Pre-fix the recorder minted out-of-range function ids when
-        // the same procedure was re-entered from a different asmop
-        // line, so the two trailing call_entries inside `compute.masm`
-        // had no resolvable `function` field.  Post-fix the dedup
-        // cache keeps the writer-level id stable, so every call_entry
-        // is named — and the previously-anonymous events resolve to
-        // `#main` and `nested_control_flow` (their actual context
-        // names at the boundary), not `arithmetic_demo`.  This means
-        // `nested_control_flow` now appears twice in the call sequence
-        // and `arithmetic_demo` only once; we update the args
-        // assertions to match the actual operand stack at each
-        // boundary.
         (
             "::nested_control_flow",
             0,
-            &[("s0", 0), ("s1", 8), ("s2", 150), ("s3", 15)],
+            &[("s0", 8), ("s1", 150), ("s2", 15), ("s3", 5040)],
         ),
         (
             "::nested_control_flow",
             1,
-            &[("s0", 0), ("s1", 3), ("s2", 9), ("s3", 150)],
+            &[("s0", 3), ("s1", 9), ("s2", 150), ("s3", 15)],
         ),
     ];
     for (suffix, occurrence, expected) in expected_args {

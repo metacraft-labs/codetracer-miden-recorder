@@ -398,6 +398,11 @@ impl MidenTracer {
         // it holds the callee's final after-state result.  `None` when
         // the returning context left an empty operand stack.
         let mut last_stack_top: Option<i64> = None;
+        // Full top-4 operand stack snapshot captured at the LAST cycle of the
+        // most recently completed asmop. Used at call boundaries so `s0..s3`
+        // reflect the caller's pre-call operand stack rather than cycle-1
+        // internal micro-ops (like `loc_store`'s `fmp` offset push).
+        let mut last_completed_stack: Vec<i64> = Vec::new();
 
         for result in vm_state_iter {
             let state: VmState = match result {
@@ -486,6 +491,26 @@ impl MidenTracer {
                     current_num_locals,
                     felt_type_id,
                 );
+            }
+
+            // Capture post-op operand stack at the final cycle of each asmop.
+            let is_last_cycle = asmop.cycle_idx() == asmop.num_cycles();
+            if is_last_cycle && asmop.cycle_idx() != 1 {
+                let d = state.stack.len().min(4);
+                last_completed_stack.clear();
+                for i in 0..d {
+                    let v = state.stack[i].as_int() as i64;
+                    last_completed_stack.push(v);
+                    TraceWriter::register_variable_with_full_value(
+                        &mut *self.writer,
+                        &format!("stack[{i}]"),
+                        ValueRecord::Int {
+                            i: v,
+                            type_id: felt_type_id,
+                        },
+                    );
+                }
+                last_stack_top = last_completed_stack.first().copied();
             }
 
             // Only process the first cycle of each assembly instruction to avoid duplicates.
@@ -721,46 +746,73 @@ impl MidenTracer {
 
                         if caller_invokes_both && !prev_invokes_ctx {
                             // Sibling: close the previous call first.
-                            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
-                            // Stage call args from the operand stack — same
-                            // logic as the deeper-call branch below.
-                            let arg_depth = state.stack.len().min(4);
-                            for i in 0..arg_depth {
-                                let int_val = state.stack[i].as_int() as i64;
-                                let value = ValueRecord::Int {
-                                    i: int_val,
+                            let sib_ret = match last_stack_top {
+                                Some(v) => ValueRecord::Int {
+                                    i: v,
                                     type_id: felt_type_id,
-                                };
-                                let _ =
-                                    TraceWriter::arg(&mut *self.writer, &format!("s{i}"), value);
+                                },
+                                None => NONE_VALUE,
+                            };
+                            TraceWriter::register_return(&mut *self.writer, sib_ret);
+                            // Stage call args from the pre-call operand stack.
+                            if !last_completed_stack.is_empty() {
+                                for (i, &int_val) in last_completed_stack.iter().enumerate() {
+                                    let value = ValueRecord::Int {
+                                        i: int_val,
+                                        type_id: felt_type_id,
+                                    };
+                                    let _ = TraceWriter::arg(
+                                        &mut *self.writer,
+                                        &format!("s{i}"),
+                                        value,
+                                    );
+                                }
+                            } else {
+                                let arg_depth = state.stack.len().min(4);
+                                for i in 0..arg_depth {
+                                    let int_val = state.stack[i].as_int() as i64;
+                                    let value = ValueRecord::Int {
+                                        i: int_val,
+                                        type_id: felt_type_id,
+                                    };
+                                    let _ = TraceWriter::arg(
+                                        &mut *self.writer,
+                                        &format!("s{i}"),
+                                        value,
+                                    );
+                                }
                             }
                             TraceWriter::register_call(&mut *self.writer, new_fn_id, vec![]);
                         } else {
                             // Entering a new context (call).
                             context_stack.push(prev_ctx.clone());
 
-                            // Stage the visible operand-stack top as canonical
-                            // call args (audit checklist (c)). Miden has no
-                            // separate parameter list — procedures consume
-                            // arguments off the operand stack — so the top-of-
-                            // stack at the call boundary is the closest
-                            // analogue to the calling-convention argument
-                            // registers other recorders stage (PolkaVM 1.55
-                            // A0..A5; Cairo 1.50 ContractCall calldata).
-                            // We use names `s0`..`s3` to avoid colliding with
-                            // the per-step `stack[i]` variable dump below.
-                            // Pre-fix the recorder always passed `vec![]` here
-                            // — the calltrace pane showed every procedure with
-                            // empty arguments.
-                            let arg_depth = state.stack.len().min(4);
-                            for i in 0..arg_depth {
-                                let int_val = state.stack[i].as_int() as i64;
-                                let value = ValueRecord::Int {
-                                    i: int_val,
-                                    type_id: felt_type_id,
-                                };
-                                let _ =
-                                    TraceWriter::arg(&mut *self.writer, &format!("s{i}"), value);
+                            if !last_completed_stack.is_empty() {
+                                for (i, &int_val) in last_completed_stack.iter().enumerate() {
+                                    let value = ValueRecord::Int {
+                                        i: int_val,
+                                        type_id: felt_type_id,
+                                    };
+                                    let _ = TraceWriter::arg(
+                                        &mut *self.writer,
+                                        &format!("s{i}"),
+                                        value,
+                                    );
+                                }
+                            } else {
+                                let arg_depth = state.stack.len().min(4);
+                                for i in 0..arg_depth {
+                                    let int_val = state.stack[i].as_int() as i64;
+                                    let value = ValueRecord::Int {
+                                        i: int_val,
+                                        type_id: felt_type_id,
+                                    };
+                                    let _ = TraceWriter::arg(
+                                        &mut *self.writer,
+                                        &format!("s{i}"),
+                                        value,
+                                    );
+                                }
                             }
 
                             TraceWriter::register_call(&mut *self.writer, new_fn_id, vec![]);
@@ -820,31 +872,25 @@ impl MidenTracer {
             }
 
             // -- Emit stack top values as variables --------------------------------------
-            let stack_depth = state.stack.len().min(4);
-            for i in 0..stack_depth {
-                let felt_val = state.stack[i];
-                let int_val = felt_val.as_int() as i64;
-                let name = format!("stack[{}]", i);
-                let value = ValueRecord::Int {
-                    i: int_val,
-                    type_id: felt_type_id,
-                };
-                TraceWriter::register_variable_with_full_value(&mut *self.writer, &name, value);
+            // Only emit stack[0..4] on single-cycle ops here; multi-cycle ops
+            // emit their post-op stack on their final cycle (above) so internal
+            // micro-ops like `loc_store`'s fmp offset never pollute the trace.
+            if is_last_cycle {
+                let stack_depth = state.stack.len().min(4);
+                last_completed_stack.clear();
+                for i in 0..stack_depth {
+                    let felt_val = state.stack[i];
+                    let int_val = felt_val.as_int() as i64;
+                    last_completed_stack.push(int_val);
+                    let name = format!("stack[{}]", i);
+                    let value = ValueRecord::Int {
+                        i: int_val,
+                        type_id: felt_type_id,
+                    };
+                    TraceWriter::register_variable_with_full_value(&mut *self.writer, &name, value);
+                }
+                last_stack_top = last_completed_stack.first().copied();
             }
-
-            // Capture the current operand-stack top for the call->return
-            // boundary re-observation above.  On the iteration where a
-            // callee's context yields back to the caller, this still
-            // holds the callee's final after-state `stack[0]` (the
-            // caller's asmop that triggers the return detection is
-            // processed at the TOP of the loop, before this line runs
-            // again), so the return value the caller sees is the value
-            // the callee left on the shared operand stack.
-            last_stack_top = if !state.stack.is_empty() {
-                Some(state.stack[0].as_int() as i64)
-            } else {
-                None
-            };
 
             // -- Emit Word value at a mem_loadw / loc_loadw -------------------------------
             // The recorder normally observes VM state at

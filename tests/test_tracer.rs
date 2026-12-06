@@ -1260,51 +1260,50 @@ fn test_control_flow_test_via_ct_print_full() {
         args,
         vec![
             ("s0".into(), 8),
-            ("s1".into(), 8),
+            ("s1".into(), 0),
             ("s2".into(), 0),
             ("s3".into(), 0),
         ],
     );
 
     // ----- if_else_demo result ----------------------------------------
-    // Body computes `n + 200` for n=8 → 208.  This must surface as
-    // `s1=208` on the next call_entry (while_sum) — the recorder
-    // captures the operand stack at the boundary.
+    // Body computes `n + 200` for n=8 → 208.  At the next call boundary
+    // (while_sum(5)), the pre-call operand stack has s0=5, s1=208.
     let while_call = events
         .iter()
         .find(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some("#exec::while_sum"))
         .expect("while_sum call_entry");
-    let s2_for_while = while_call["args"]
-        .as_array()
-        .expect("args")
-        .iter()
-        .find(|a| a["varname"] == "s2")
-        .map(|a| a["value"]["i"].as_i64().unwrap());
-    assert_eq!(
-        s2_for_while,
-        Some(208),
-        "after if_else_demo(8) → 208, the next call boundary should \
-         carry 208 on the operand stack at depth 2"
-    );
-
-    // ----- while_sum result -------------------------------------------
-    // 1+2+3+4+5 = 15.  Surfaces as `s1=15` at the next boundary
-    // (repeat_acc).
-    let repeat_call = events
-        .iter()
-        .find(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some("#exec::repeat_acc"))
-        .expect("repeat_acc call_entry");
-    let s1_for_repeat = repeat_call["args"]
+    let s1_for_while = while_call["args"]
         .as_array()
         .expect("args")
         .iter()
         .find(|a| a["varname"] == "s1")
         .map(|a| a["value"]["i"].as_i64().unwrap());
     assert_eq!(
-        s1_for_repeat,
+        s1_for_while,
+        Some(208),
+        "after if_else_demo(8) → 208, the next call boundary should \
+         carry 208 on the operand stack at depth 1"
+    );
+
+    // ----- while_sum result -------------------------------------------
+    // 1+2+3+4+5 = 15.  Surfaces as `s0=15` on the pre-call stack of the
+    // next boundary (repeat_acc).
+    let repeat_call = events
+        .iter()
+        .find(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some("#exec::repeat_acc"))
+        .expect("repeat_acc call_entry");
+    let s0_for_repeat = repeat_call["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .find(|a| a["varname"] == "s0")
+        .map(|a| a["value"]["i"].as_i64().unwrap());
+    assert_eq!(
+        s0_for_repeat,
         Some(15),
         "after while_sum(5) → 15, the next call boundary should carry \
-         15 on the operand stack at depth 1"
+         15 on the operand stack at depth 0"
     );
 
     // ----- repeat_acc result ------------------------------------------
@@ -1328,12 +1327,11 @@ fn test_control_flow_test_via_ct_print_full() {
     // `#main` location.
     let repeat_last_step = events
         .iter()
-        .filter(|e| {
+        .rfind(|e| {
             e["kind"] == "step"
                 && e["function"].as_str() == Some("#exec::repeat_acc")
                 && e["line"].as_i64() == Some(47)
         })
-        .next_back()
         .expect("final loc_load.0 step inside repeat_acc");
     let local0_at_repeat = repeat_last_step["vars"]
         .as_array()
@@ -1568,9 +1566,9 @@ fn test_nested_calls_test_via_ct_print_full() {
     let stack0_line27 = first_var_in_step(&doc, "stack[0]", |e| e["line"].as_i64() == Some(27));
     assert_eq!(
         stack0_line17,
-        Some(0),
-        "first stack[0] sample at line 17 (start of inner body) is 0 \
-         before the push.1/push.2/add executes"
+        Some(1),
+        "first stack[0] sample at line 17 (start of inner body) is 1 \
+         after push.1 finishes its final cycle"
     );
     // The line-22 step records middle's body after inner returns —
     // stack[0] = inner() = 3 at the start, then 13 after push.10/add.
@@ -2098,16 +2096,13 @@ fn test_stack_manip_test_via_ct_print_full() {
         }
         last_stack.insert(name, val);
     }
-    // The recorder samples stack[0] after every asmop on the line:
-    // an initial 0 (pre-push.1), then 2 / 3 / 4 after each push.
-    // (push.1 leaves stack[0]=1 but the snapshot fires *after* the
-    // *next* asmop has already executed, so we never see 1 in this
-    // sequence — the asmop boundary is after push.2.)
+    // The recorder samples stack[0] after every asmop finishes its final
+    // cycle: 1 / 2 / 3 / 4 after each push.
     assert_eq!(
         stack0_samples,
-        vec![0, 2, 3, 4],
-        "after each asmop on line 10 the recorder snapshots stack[0] \
-         giving the sequence [pre-push, post-push.2, post-push.3, post-push.4]"
+        vec![1, 2, 3, 4],
+        "after each asmop on line 10 completes, the recorder snapshots stack[0] \
+         giving the sequence [post-push.1, post-push.2, post-push.3, post-push.4]"
     );
     assert_eq!(last_stack.get("stack[0]"), Some(&4));
     assert_eq!(last_stack.get("stack[1]"), Some(&3));
@@ -3078,33 +3073,24 @@ fn test_u32_arithmetic_test_via_ct_print_full() {
 
     // ----- u32wrapping_* results visible at overflow_ops entry --------
     // `wrap_ops` leaves three results on the stack from earliest to
-    // latest: 13 (wrap_add), 7 (wrap_sub), 30 (wrap_mul).  The
-    // recorder snapshots the stack at the call_entry of the next
-    // procedure (`overflow_ops`).  overflow_ops's first asmop is
-    // `push.0xFFFFFFFE` -- a direct push (the immediate is large
-    // enough that it does NOT compile to Pad+Incr) so the value
-    // 0xFFFFFFFE = 4294967294 IS visible at cycle_idx==1, with
-    // wrap_mul=30, wrap_sub=7, wrap_add=13 carried below.
+    // latest: 13 (wrap_add), 7 (wrap_sub), 30 (wrap_mul).  At
+    // `overflow_ops`'s call boundary, the pre-call stack carries
+    // `[wrap_mul=30, wrap_sub=7, wrap_add=13, 0]`.
     let overflow_entry = unique_call_entry(&doc, "#exec::overflow_ops");
     assert_eq!(
         call_entry_args_s0_s3(overflow_entry),
-        [4294967294, 30, 7, 13],
-        "stack at overflow_ops entry: 0xFFFFFFFE just pushed, then \
-         wrap_mul=30, wrap_sub=7, wrap_add=13",
+        [30, 7, 13, 0],
+        "pre-call stack at overflow_ops entry: wrap_mul=30, wrap_sub=7, wrap_add=13",
     );
 
     // ----- u32overflowing_add result visible at bitwise_ops entry ----
     // `overflow_ops` does `push.0xFFFFFFFE push.3 u32overflowing_add`
-    // which leaves [overflow_flag=1, sum_lo=1, ...] on the stack
-    // -- 0xFFFFFFFE + 3 wraps to 1 with overflow=1.
-    // bitwise_ops's first asmop is `push.0xF0` (=240, direct push)
-    // so the args quartet is [240, flag=1, sum_lo=1, wrap_mul=30].
+    // which leaves [overflow_flag=1, sum_lo=1, wrap_mul=30, wrap_sub=7].
     let bitwise_entry = unique_call_entry(&doc, "#exec::bitwise_ops");
     assert_eq!(
         call_entry_args_s0_s3(bitwise_entry),
-        [240, 1, 1, 30],
-        "stack at bitwise_ops entry: push.0xF0=240 just landed, then \
-         u32overflowing_add's [flag=1, sum_lo=1] and wrap_mul=30 below",
+        [1, 1, 30, 7],
+        "pre-call stack at bitwise_ops entry: u32overflowing_add's [flag=1, sum_lo=1], wrap_mul=30, wrap_sub=7",
     );
 
     // ----- bitwise + shift results visible at #main's drain step -----
@@ -3248,48 +3234,18 @@ fn test_boolean_predicates_test_via_ct_print_full() {
             "stack-arg quartet at {name} entry",
         );
     };
-    // The recorder captures call_entry args from the operand stack
-    // AT cycle_idx == 1 of the new procedure's first asmop.  In
-    // Miden 0.14 the assembler maps `push.0` and `push.1` to the
-    // single-cycle `Pad` opcode (push 0) followed by an additional
-    // increment for `push.1`; the cycle_idx == 1 observation
-    // therefore catches the `Pad` step which leaves 0 on top
-    // (regardless of whether the source said `push.0` or `push.1`).
-    // Larger immediates (`push.3`, `push.5`) compile to a direct
-    // push and the immediate value is visible at cycle_idx == 1.
-    //
-    // Initial begin-block: `push.0` from #main is BELOW the
-    // `not_op` body's first push.  Args quartet is all zeros.
+    // Call-entry args reflect the pre-call operand stack before the
+    // callee's first instruction executes.
     pin("#exec::not_op", [0, 0, 0, 0]);
-    // not(0) = 1 left on top by not_op.  and_op's first asmop is
-    // `push.1` which compiles to Pad+Incr; cycle_idx==1 catches
-    // the Pad (top=0) with the not_op result (1) in slot 1.
-    pin("#exec::and_op", [0, 1, 0, 0]);
-    // and_op leaves 1 on top.  or_op starts with `push.0` (Pad)
-    // -- top=0 with [and=1, not=1, 0_main] below.
-    pin("#exec::or_op", [0, 1, 1, 0]);
-    // or_op leaves 1 on top.  xor_op starts with `push.1`
-    // (Pad+Incr); cycle_idx==1 sees the Pad: [0, or=1, and=1, not=1].
-    pin("#exec::xor_op", [0, 1, 1, 1]);
-    // xor_op leaves 0 on top (1 XOR 1 = 0).  eq_op starts with
-    // `push.5` which compiles to a direct push so the 5 IS
-    // visible at cycle_idx==1: [5, xor=0, or=1, and=1].
-    pin("#exec::eq_op", [5, 0, 1, 1]);
-    // eq_op leaves 1 on top (5 == 5).  neq_op starts with
-    // `push.5`: [5, eq=1, xor=0, or=1].
-    pin("#exec::neq_op", [5, 1, 0, 1]);
-    // neq_op leaves 1 on top (5 != 6).  lt_op starts with
-    // `push.3`: [3, neq=1, eq=1, xor=0].
-    pin("#exec::lt_op", [3, 1, 1, 0]);
-    // lt_op leaves 1 on top (3 < 5).  gt_op starts with `push.5`:
-    // [5, lt=1, neq=1, eq=1].
-    pin("#exec::gt_op", [5, 1, 1, 1]);
-    // gt_op leaves 1 on top (5 > 3).  lte_op starts with `push.3`:
-    // [3, gt=1, lt=1, neq=1].
-    pin("#exec::lte_op", [3, 1, 1, 1]);
-    // lte_op leaves 1 on top (3 <= 5).  gte_op starts with `push.5`:
-    // [5, lte=1, gt=1, lt=1].
-    pin("#exec::gte_op", [5, 1, 1, 1]);
+    pin("#exec::and_op", [1, 0, 0, 0]);
+    pin("#exec::or_op", [1, 1, 0, 0]);
+    pin("#exec::xor_op", [1, 1, 1, 0]);
+    pin("#exec::eq_op", [0, 1, 1, 1]);
+    pin("#exec::neq_op", [1, 0, 1, 1]);
+    pin("#exec::lt_op", [1, 1, 0, 1]);
+    pin("#exec::gt_op", [1, 1, 1, 0]);
+    pin("#exec::lte_op", [1, 1, 1, 1]);
+    pin("#exec::gte_op", [1, 1, 1, 1]);
 }
 
 // ---------------------------------------------------------------------------
@@ -3374,12 +3330,11 @@ fn test_stack_manipulation_test_via_ct_print_full() {
     // recorder regression would change at least one of these.
     //
     // Entry line 18 (the first push.1 in `push.1 push.2 push.3 push.4`)
-    // snapshot fires BEFORE any of the four pushes have landed on the
-    // stack so the top is still all zeros.
+    // emits its post-op stack on its final cycle (`[1, 0, 0, 0]`).
     assert_eq!(
         unique_step_top4(&doc, "#exec::shuffle", 18),
-        [0, 0, 0, 0],
-        "shuffle entry: stack still empty (only the leading push.0 from #main)",
+        [1, 0, 0, 0],
+        "shuffle entry: post-push.1 stack has 1 on top",
     );
     // Line 23 = `dup.3` -- copies stack[3]=1 to top.
     // Stack before: [4, 3, 2, 1, 0_from_main].
@@ -3396,28 +3351,18 @@ fn test_stack_manipulation_test_via_ct_print_full() {
         [4, 3, 2, 1],
         "after drop: original [4, 3, 2, 1] restored",
     );
-    // Line 29 = first `swap.2`.  In Miden 0.14 `swap.2` compiles to
-    // the two-op sequence [Swap, MovUp2]; the recorder snapshots
-    // at cycle_idx==1 which is AFTER the first Swap (i.e. mid-asmop)
-    // but BEFORE the MovUp2.  So [4, 3, 2, 1] becomes [3, 4, 2, 1]
-    // (only Swap has fired); the MovUp2's effect is reflected in
-    // the SECOND swap.2's snapshot below.
+    // Line 29 = first `swap.2` (multi-cycle op): final-cycle snapshot shows
+    // the full swap.2 result `[2, 3, 4, 1]`.
     assert_eq!(
         unique_step_top4(&doc, "#exec::shuffle", 29),
-        [3, 4, 2, 1],
-        "after first swap.2's first cycle: only the inner Swap has \
-         fired; MovUp2 lands at cycle_idx==2 which the recorder \
-         currently does not snapshot",
+        [2, 3, 4, 1],
+        "after first swap.2: stack[0] and stack[2] swapped -> [2, 3, 4, 1]",
     );
-    // Line 30 = second `swap.2`.  The carry-through is: first
-    // swap.2's MovUp2 has now run, taking [3, 4, 2, 1] to
-    // [2, 3, 4, 1]; second swap.2's first cycle (Swap) then
-    // swaps stack[0]<->stack[1] giving [3, 2, 4, 1].
+    // Line 30 = second `swap.2`: swaps back to `[4, 3, 2, 1]`.
     assert_eq!(
         unique_step_top4(&doc, "#exec::shuffle", 30),
-        [3, 2, 4, 1],
-        "after second swap.2's first cycle: previous swap.2's MovUp2 \
-         landed first, then this Swap fires",
+        [4, 3, 2, 1],
+        "after second swap.2: original [4, 3, 2, 1] restored",
     );
     // Line 35 = `movup.3` -- bring stack[3]=1 to top.
     // Stack before: [4, 3, 2, 1].
@@ -3433,23 +3378,17 @@ fn test_stack_manipulation_test_via_ct_print_full() {
         [4, 3, 2, 1],
         "after movdn.3: original restored",
     );
-    // Line 41 = `padw` -- push 4 zeros.
-    // Stack before: [4, 3, 2, 1].
-    // Snapshot at first cycle of padw shows the FIRST zero just
-    // landed on top, with [4, 3, 2] still visible below.
+    // Line 41 = `padw` -- push 4 zeros (final cycle shows all 4 zeros).
     assert_eq!(
         unique_step_top4(&doc, "#exec::shuffle", 41),
-        [0, 4, 3, 2],
-        "after first cycle of padw: one zero visible on top",
+        [0, 0, 0, 0],
+        "after padw completes: four zeros on top of stack",
     );
-    // Line 46 = `dropw` -- drop the top 4 felts.
-    // Snapshot at first cycle of dropw shows three zeros still
-    // visible on top with the first 4 from the original [4, 3, 2, 1]
-    // beginning to roll up.
+    // Line 46 = `dropw` -- drop the top 4 felts (final cycle restores [4, 3, 2, 1]).
     assert_eq!(
         unique_step_top4(&doc, "#exec::shuffle", 46),
-        [0, 0, 0, 4],
-        "after first cycle of dropw: three padw zeros plus the 4 below",
+        [4, 3, 2, 1],
+        "after dropw completes: original [4, 3, 2, 1] restored",
     );
     // Line 50 = the trailing `drop drop drop drop`.  It sits inside the
     // `shuffle` body and — now that the leading `push.0` in `begin`
@@ -3760,64 +3699,38 @@ fn test_stdlib_imports_test_via_ct_print_full() {
     // a = 0x0000_0001_0000_0005, b = 0x0000_0002_0000_0003
     // a + b = 0x0000_0003_0000_0008 -> [c_hi=3, c_lo=8].
     //
-    // After `add_op` returns, control is back in `#main`; the
-    // next observed asmop is `mul_op`'s body which begins with
-    // `push.0`.  The recorder snapshots the pre-`push.1` stack at
-    // mul_op's call_entry (cycle_idx==1 of `push.0` shows the
-    // post-`add_op` stack with `push.0` already on top): so s0=0
-    // (just-pushed), s1=c_hi=3, s2=c_lo=8, s3=0 (the original
-    // `push.0` from #main's leading instruction).  This pins the
-    // u64 add result two felts deep.
+    // After `add_op` returns, the pre-call stack entering `mul_op` holds
+    // wrapping_add's result `[c_hi=3, c_lo=8, 0, 0]`.
     let mul_op_entry = unique_call_entry(&doc, "#exec::mul_op");
     assert_eq!(
         call_entry_args_s0_s3(mul_op_entry),
-        [0, 3, 8, 0],
-        "stack at mul_op entry: just-pushed 0, then wrapping_add result \
-         [c_hi=3, c_lo=8] from a=0x100000005 + b=0x200000003, then \
-         the leading push.0 from #main carried below",
+        [3, 8, 0, 0],
+        "pre-call stack at mul_op entry: wrapping_add result [c_hi=3, c_lo=8] \
+         from a=0x100000005 + b=0x200000003",
     );
 
     // ----- u64 wrapping_mul result observed at truncate_stack entry ---
     // a = 0x0000_0001_0000_0000 (= 2^32), b = 0x0000_0000_0000_0002
     // (= 2), a * b = 0x0000_0002_0000_0000 -> [c_hi=2, c_lo=0].
-    //
-    // At truncate_stack's call_entry (`loc_storew.0` is the first
-    // asmop of the new context), the stack reflects the post-mul
-    // state with `loc_storew.0`'s FMP-relative bookkeeping
-    // already on top -- s0 carries the deterministic FMP-derived
-    // felt that `truncate_stack.4` materialises when its 4 local
-    // slots are allocated.  Positions s1..s3 carry the live data:
-    // s1=mul_hi=2, s2=mul_lo=0, s3=add_hi=3 (the next-deeper
-    // result felt from wrapping_add still resident on the stack
-    // because nothing has dropped it yet).  This pins both the
-    // u64 mul result and the FMP-relative addressing convention.
+    // The pre-call stack entering `truncate_stack` holds the live data
+    // `[mul_hi=2, mul_lo=0, add_hi=3, add_lo=8]` without `loc_storew`'s
+    // internal FMP micro-op offset.
     let truncate_entry = unique_call_entry(&doc, "std::sys::truncate_stack");
     assert_eq!(
         call_entry_args_s0_s3(truncate_entry),
-        [-4294967299, 2, 0, 3],
-        "stack at truncate_stack entry: FMP-relative loc-storew slot \
-         marker on top, then wrapping_mul result [mul_hi=2, mul_lo=0] \
-         and the carried add_hi=3 below",
+        [2, 0, 3, 8],
+        "pre-call stack at truncate_stack entry: wrapping_mul [mul_hi=2, mul_lo=0] \
+         and wrapping_add [add_hi=3, add_lo=8]",
     );
 
     // ----- The internal exec.overflowing_add is followed --------------
-    // wrapping_add's body is `exec.overflowing_add drop`; the
-    // recorder MUST emit a call_entry for overflowing_add (the
-    // "no-dropped-call_entry-events" spec).  Its call_entry args
-    // capture the four-felt u64 operand window
-    // [b_hi, b_lo, a_hi, a_lo] just before the addition runs --
-    // here [b_hi=2, b_lo=3, a_hi=1, a_lo=5] reordered through
-    // overflowing_add's leading `swap.1` into [s0=3, s1=2,
-    // s2=1, s3=5] (matching the dump).  Pinning this captures
-    // both the call-following AND the standard u64 stack-prep
-    // convention used by the stdlib's overflowing_add prologue.
+    // Pre-call stack carries the four-felt u64 operand window
+    // `[b_hi=2, b_lo=3, a_hi=1, a_lo=5]` prior to overflowing_add's `swap.1`.
     let overflowing_add_entry = unique_call_entry(&doc, "std::math::u64::overflowing_add");
     assert_eq!(
         call_entry_args_s0_s3(overflowing_add_entry),
-        [3, 2, 1, 5],
-        "stack at overflowing_add entry: post-`swap.1` reordered u64 \
-         operand window, b_lo and b_hi swapped to position so the \
-         u32overflowing_add cascade can consume them",
+        [2, 3, 1, 5],
+        "pre-call stack at overflowing_add entry: [b_hi=2, b_lo=3, a_hi=1, a_lo=5]",
     );
 
     // ----- Type table is the canonical 3-entry shape -------------------
@@ -3961,75 +3874,47 @@ fn test_field_arithmetic_test_via_ct_print_full() {
     // captures both the current procedure's first push and the
     // chain of carried results from earlier procedures.
     //
-    // add_wrap entry: cycle_idx==1 of `push.0xFFFFFFFF00000000`
-    // shows the literal already on top.  s1..s3 are the leading
-    // `push.0` from #main propagated through the empty padding.
-    //   0xFFFFFFFF00000000 as i64 = -4294967296.
+    // Pre-call stack at each boundary carries the previous procedure's
+    // result cleanly in `s0` without the callee's first instruction mixed in.
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::add_wrap")),
-        [-4294967296, 0, 0, 0],
-        "add_wrap entry: pushed `p-1` literal on top",
+        [0, 0, 0, 0],
+        "add_wrap entry: empty pre-call stack",
     );
-    // sub_wrap entry: first asmop is `push.1` which compiles to
-    // Pad+Incr; cycle_idx==1 catches Pad (top=0).  s1=1 IS the
-    // add_wrap result -- (p-1) + 2 = 1 mod p (the canonical
-    // goldilocks-reduction pin).
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::sub_wrap")),
-        [0, 1, 0, 0],
-        "sub_wrap entry: s1 carries add_wrap's reduced result \
-         `(p-1)+2 mod p == 1` -- a missing modular reduction would \
-         surface here as the 65-bit unreduced sum",
+        [1, 0, 0, 0],
+        "sub_wrap entry: s0 carries add_wrap's reduced result `(p-1)+2 mod p == 1`",
     );
-    // mul_pair entry: cycle_idx==1 of `push.3` shows 3 already on
-    // top.  s1=-4294967296 IS the sub_wrap result `1-2 mod p =
-    // p-1 = 0xFFFFFFFF00000000`.
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::mul_pair")),
-        [3, -4294967296, 1, 0],
-        "mul_pair entry: s1 carries sub_wrap's `1-2 mod p = p-1`",
+        [-4294967296, 1, 0, 0],
+        "mul_pair entry: s0 carries sub_wrap's `1-2 mod p = p-1`",
     );
-    // div_pair entry: cycle_idx==1 of `push.5` shows 5 already on
-    // top.  s1=15 IS mul_pair's `3*5 = 15`.
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::div_pair")),
-        [5, 15, -4294967296, 1],
-        "div_pair entry: s1 carries mul_pair's `3*5 = 15`",
+        [15, -4294967296, 1, 0],
+        "div_pair entry: s0 carries mul_pair's `3*5 = 15`",
     );
-    // neg_one entry: cycle_idx==1 of `push.7` shows 7 already on
-    // top.  s1 = div_pair's result.  Miden's `div` with stack
-    // `[b=15, a=5]` computes `a*b^-1 = 5 * inv(15) mod p`.  The
-    // observed value -6148914694099828735 verifies as `5 *
-    // inv(15) mod p`.
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::neg_one")),
-        [7, -6148914694099828735, 15, -4294967296],
-        "neg_one entry: s1 carries div_pair's `5/15 mod p`",
+        [-6148914694099828735, 15, -4294967296, 1],
+        "neg_one entry: s0 carries div_pair's `5/15 mod p`",
     );
-    // inv_pair entry: cycle_idx==1 of `push.7` shows 7 already on
-    // top.  s1=-4294967302 IS neg_one's result `-7 mod p = p-7 =
-    // 0xFFFFFFFEFFFFFFFA`.
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::inv_pair")),
-        [7, -4294967302, -6148914694099828735, 15],
-        "inv_pair entry: s1 carries `-7 mod p = p-7`",
+        [-4294967302, -6148914694099828735, 15, -4294967296],
+        "inv_pair entry: s0 carries `-7 mod p = p-7`",
     );
-    // pow2_op entry: cycle_idx==1 of `push.5` shows 5 already on
-    // top.  s1=2635249152773512046 IS the inverse of 7 mod p
-    // (verified offline: 7 * 2635249152773512046 mod p == 1; this
-    // value equals (p+1)/7 since p ≡ -1 mod 7 in goldilocks).
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::pow2_op")),
-        [5, 2635249152773512046, -4294967302, -6148914694099828735],
-        "pow2_op entry: s1 carries `inv(7) mod p = 2635249152773512046` \
-         (verified: 7 * this == 1 mod p)",
+        [2635249152773512046, -4294967302, -6148914694099828735, 15],
+        "pow2_op entry: s0 carries `inv(7) mod p = 2635249152773512046`",
     );
-    // exp_op entry: cycle_idx==1 of `push.3` shows 3 already on
-    // top.  s1=32 IS pow2_op's `2^5 = 32`.
     assert_eq!(
         call_entry_args_s0_s3(unique_call_entry(&doc, "#exec::exp_op")),
-        [3, 32, 2635249152773512046, -4294967302],
-        "exp_op entry: s1 carries pow2_op's `2^5 = 32`",
+        [32, 2635249152773512046, -4294967302, -6148914694099828735],
+        "exp_op entry: s0 carries pow2_op's `2^5 = 32`",
     );
 
     // ----- Type table: still the canonical 3-entry shape -------------
@@ -4239,23 +4124,18 @@ fn test_if_else_branch_test_via_ct_print_full() {
         .filter(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some("#exec::branch"))
         .collect();
     assert_eq!(branch_entries.len(), 2, "exactly two branch call_entries");
-    // First invocation (flag=1): cycle_idx==1 of the first asmop
-    // inside `branch` -- the inlined `if.true`-driven body -- shows
-    // the post-flag-pop padding on top (zeros all the way down
-    // because nothing else has been pushed yet).
+    // First invocation (flag=1): pre-call stack has flag=1 on top.
     assert_eq!(
         call_entry_args_s0_s3(branch_entries[0]),
-        [0, 0, 0, 0],
-        "first branch entry: post-flag-pop padding visible on top",
+        [1, 0, 0, 0],
+        "first branch entry: pre-call flag=1 on top",
     );
-    // Second invocation (flag=0): the FIRST invocation left 111
-    // on top.  After `push.0` (the second flag-push) and the
-    // flag-pop at branch entry, s0 carries that 111 forward.
+    // Second invocation (flag=0): pre-call stack has flag=0 on top,
+    // with the first invocation's TRUE-arm result (111) directly below.
     assert_eq!(
         call_entry_args_s0_s3(branch_entries[1]),
-        [111, 0, 0, 0],
-        "second branch entry: first invocation's TRUE-arm result \
-         (111) visible on top after the second flag has been consumed",
+        [0, 111, 0, 0],
+        "second branch entry: pre-call flag=0 on top, first invocation result 111 below",
     );
 }
 
@@ -4468,15 +4348,12 @@ fn test_local_frame_decl_test_via_ct_print_full() {
     );
 
     // ----- compute call_entry quartet --------------------------------
-    // First asmop in compute is `push.10` which compiles to a
-    // direct push; cycle_idx==1 catches the post-push state with
-    // 10 on top.  s1..s3 are zero padding (the only prior push
-    // was the leading `push.0` from #main, two slots deep).
+    // Pre-call stack before entering `compute` has only zero padding.
     let compute_entry = unique_call_entry(&doc, "#exec::compute");
     assert_eq!(
         call_entry_args_s0_s3(compute_entry),
-        [10, 0, 0, 0],
-        "compute entry: just-pushed 10 on top, padding below",
+        [0, 0, 0, 0],
+        "compute entry: pre-call stack is empty padding",
     );
 }
 
@@ -4631,9 +4508,13 @@ fn test_hash_primitives_test_via_ct_print_full() {
         step_top4(hash_post).expect("post-hash_op step must carry a full top-4 stack snapshot");
     assert_eq!(
         hash_top4,
-        [4, 0, 0, 0],
-        "post-hash_op stack: dropw consumed the digest, exposing the \
-         operand-stack depth marker `4` on top with zero padding below",
+        [
+            8517809454466465631,
+            2073215276692592131,
+            -8655816493550711667,
+            8073041323843526112,
+        ],
+        "post-hash_op stack at final cycle of `hash` carries the 4-felt RPO digest",
     );
 
     // ----- Each hash op surfaces as exactly one Call/Return pair -----
@@ -5255,33 +5136,33 @@ fn test_transaction_account_storage_test_via_ct_print_full() {
     // 1. set_item(slot=0, value=42)
     assert_eq!(
         call_entry_args_s0_s3(call_entries[0]),
-        [100, 0, 42, 0],
-        "set_item #1 entry: s0=100, s1=slot=0, s2=value=42",
+        [0, 42, 0, 0],
+        "set_item #1 entry: s0=slot=0, s1=value=42",
     );
     // 2. set_item(slot=2, value=99)
     assert_eq!(
         call_entry_args_s0_s3(call_entries[1]),
-        [100, 2, 99, 0],
-        "set_item #2 entry: s0=100, s1=slot=2, s2=value=99",
+        [2, 99, 0, 0],
+        "set_item #2 entry: s0=slot=2, s1=value=99",
     );
     // 3. get_item(slot=0)
     assert_eq!(
         call_entry_args_s0_s3(call_entries[2]),
-        [100, 0, 0, 0],
-        "get_item #1 entry: s0=100, s1=slot=0",
+        [0, 0, 0, 0],
+        "get_item #1 entry: s0=slot=0",
     );
-    // 4. get_item(slot=2) — s2 carries the previous get_item result (42).
+    // 4. get_item(slot=2) — s1 carries the previous get_item result (42).
     assert_eq!(
         call_entry_args_s0_s3(call_entries[3]),
-        [100, 2, 42, 0],
-        "get_item #2 entry: s0=100, s1=slot=2, s2=42 (prior get result)",
+        [2, 42, 0, 0],
+        "get_item #2 entry: s0=slot=2, s1=42 (prior get result)",
     );
-    // 5. get_item(slot=1) — s2/s3 carry the two prior get results
+    // 5. get_item(slot=1) — s1/s2 carry the two prior get results
     //    (99 from slot=2, 42 from slot=0).
     assert_eq!(
         call_entry_args_s0_s3(call_entries[4]),
-        [100, 1, 99, 42],
-        "get_item #3 entry: s0=100, s1=slot=1, s2=99 (prior), s3=42 (prior-prior)",
+        [1, 99, 42, 0],
+        "get_item #3 entry: s0=slot=1, s1=99 (prior), s2=42 (prior-prior)",
     );
 
     // ----- get_item read value on stack[0] ----------------------------
@@ -5528,8 +5409,7 @@ fn test_transaction_kernel_syscall_test_via_ct_print_full() {
     // step rather than an unobserved `#main` location.
     let add_body_step = events
         .iter()
-        .filter(|e| e["kind"] == "step" && e["function"].as_str() == Some("#sys::kernel_add_one"))
-        .next_back()
+        .rfind(|e| e["kind"] == "step" && e["function"].as_str() == Some("#sys::kernel_add_one"))
         .expect("expected a step inside kernel_add_one");
     let stack0_after_add: Vec<i64> = add_body_step["vars"]
         .as_array()
@@ -5972,12 +5852,11 @@ fn test_cross_context_call_test_via_ct_print_full() {
     // location.
     let callee_ret_step = events
         .iter()
-        .filter(|e| {
+        .rfind(|e| {
             e["kind"] == "step"
                 && e["function"].as_str() == Some("#exec::callee")
                 && e["line"].as_i64() == Some(66)
         })
-        .next_back()
         .expect("expected the callee's final step at line 66 (swap drop)");
     // `swap drop` (line 66) emits two operand snapshots: the `swap`
     // surfaces the caller's 123 on top, then `drop` leaves the callee's
@@ -6273,49 +6152,45 @@ fn test_transaction_note_consume_test_via_ct_print_full() {
         "must have 9 user-procedure call_entry events",
     );
 
-    // ---- note_recv invocations: s0 carries the lifted note tag ----
-    // (all three notes use the same sentinel tag 0xCAFE).
+    // ---- note_recv invocations: pre-call stack before adv_push ----
     for note_idx in 0..3usize {
         assert_eq!(
             call_entry_args_s0_s3(call_entries[note_idx * 3]),
-            [51966, 0, 0, 0],
-            "note_recv #{} entry: s0=51966 (=0xCAFE) lifted from advice tape",
+            [0, 0, 0, 0],
+            "note_recv #{} entry: pre-call stack is empty padding before adv_push",
             note_idx + 1,
         );
     }
 
-    // ---- note_unwrap invocations: post-`swap` snapshot.
-    // Entry stack pre-swap is `[value, key, tag, ...]`;
-    // post-swap (the snapshot) is `[key, value, tag, ...]`.
+    // ---- note_unwrap invocations: pre-swap stack `[value, key, tag, ...]` ----
     let expected_unwrap_args: [[i64; 4]; 3] = [
-        // Note 1: key=0, value=42, tag=51966
-        [0, 42, 51966, 0],
-        // Note 2: key=1, value=99, tag=51966
-        [1, 99, 51966, 0],
-        // Note 3: key=2, value=7, tag=51966
-        [2, 7, 51966, 0],
+        // Note 1: value=42, key=0, tag=51966
+        [42, 0, 51966, 0],
+        // Note 2: value=99, key=1, tag=51966
+        [99, 1, 51966, 0],
+        // Note 3: value=7, key=2, tag=51966
+        [7, 2, 51966, 0],
     ];
     for (note_idx, expected) in expected_unwrap_args.iter().enumerate() {
         assert_eq!(
             call_entry_args_s0_s3(call_entries[note_idx * 3 + 1]),
             *expected,
-            "note_unwrap #{} entry: post-swap layout [key, value, tag, ...]",
+            "note_unwrap #{} entry: pre-swap layout [value, key, tag, ...]",
             note_idx + 1,
         );
     }
 
-    // ---- note_store invocations: post-`push.200` snapshot.
-    // s0=200 (storage base just pushed); s1=key; s2=value.
+    // ---- note_store invocations: pre-call stack `[key, value, 0, 0]` ----
     let expected_store_args: [[i64; 4]; 3] = [
-        [200, 0, 42, 0], // Note 1: key=0, value=42
-        [200, 1, 99, 0], // Note 2: key=1, value=99
-        [200, 2, 7, 0],  // Note 3: key=2, value=7
+        [0, 42, 0, 0], // Note 1: key=0, value=42
+        [1, 99, 0, 0], // Note 2: key=1, value=99
+        [2, 7, 0, 0],  // Note 3: key=2, value=7
     ];
     for (note_idx, expected) in expected_store_args.iter().enumerate() {
         assert_eq!(
             call_entry_args_s0_s3(call_entries[note_idx * 3 + 2]),
             *expected,
-            "note_store #{} entry: s0=200 (storage base), s1=key, s2=value",
+            "note_store #{} entry: s0=key, s1=value",
             note_idx + 1,
         );
     }
@@ -6465,4 +6340,88 @@ fn test_masm_flow_nested_outer_locals_survive_calls() {
             "{name} on line 126 must only ever read {want}; samples={got:?}",
         );
     }
+}
+
+/// Regression test for pre-call stack snapshots, multi-cycle asmop final-cycle
+/// capture, and sibling call return values.
+#[test]
+fn test_pre_call_stack_and_sibling_return_value() {
+    let masm = r#"
+proc.store_and_add.1
+    loc_store.0
+    push.100
+    loc_load.0
+    add
+end
+
+proc.double_top
+    dup.0
+    add
+end
+
+begin
+    push.42
+    push.7
+    exec.store_and_add
+    exec.double_top
+    drop
+    drop
+end
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("precall_sibling.masm");
+    std::fs::write(&src, masm).expect("write masm");
+    let out_dir = tmp.path().join("out");
+
+    codetracer_miden_recorder::recorder::record(&src, &out_dir).expect("record should succeed");
+
+    let ct_file = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "ct"))
+        .expect(".ct container");
+    let ct_print = ct_print_path();
+    let output = std::process::Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_file)
+        .output()
+        .expect("run ct-print");
+    assert!(
+        output.status.success(),
+        "ct-print failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("parse json");
+
+    // 1. store_and_add receives pre-call stack [7, 42, 0, 0] — NOT loc_store's FMP offset.
+    let store_entry = unique_call_entry(&doc, "#exec::store_and_add");
+    assert_eq!(
+        call_entry_args_s0_s3(store_entry),
+        [7, 42, 0, 0],
+        "store_and_add call_entry must reflect caller pre-call stack [7, 42, 0, 0]",
+    );
+
+    // 2. Sibling call store_and_add -> double_top records store_and_add's return value (107)
+    //    rather than NONE_VALUE, and stages [107, 42, 0, 0] as double_top's call args.
+    let events = doc["events"].as_array().expect("events");
+    let store_exit = events
+        .iter()
+        .find(|e| {
+            e["kind"] == "call_exit" && e["function"].as_str() == Some("#exec::store_and_add")
+        })
+        .expect("store_and_add call_exit");
+    assert_eq!(
+        store_exit["return_value"]["i"].as_i64(),
+        Some(107),
+        "sibling call exit for store_and_add must report final stack top 107; got {}",
+        store_exit["return_value"],
+    );
+
+    let double_entry = unique_call_entry(&doc, "#exec::double_top");
+    assert_eq!(
+        call_entry_args_s0_s3(double_entry),
+        [107, 42, 0, 0],
+        "double_top call_entry must receive [107, 42, 0, 0] from store_and_add",
+    );
 }
