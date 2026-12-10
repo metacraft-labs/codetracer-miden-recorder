@@ -14,7 +14,8 @@ use miden_assembly::Assembler;
 use miden_core::crypto::merkle::{MerkleStore, MerkleTree};
 use miden_core::{Felt, Word};
 use miden_processor::{
-    AdviceInputs, AsmOpInfo, DefaultHost, MemAdviceProvider, StackInputs, VmState, execute_iter,
+    AdviceInputs, AsmOpInfo, DefaultHost, MemAdviceProvider, Operation, StackInputs, VmState,
+    execute_iter,
 };
 use miden_stdlib::StdLibrary;
 
@@ -580,6 +581,12 @@ impl MidenTracer {
         // reflect the caller's pre-call operand stack rather than cycle-1
         // internal micro-ops (like `loc_store`'s `fmp` offset push).
         let mut last_completed_stack: Vec<i64> = Vec::new();
+        // RESPAN bookkeeping for the current asmop (see the loop head):
+        // how many RESPAN cycles ran inside it, and, once its nominal
+        // last cycle is reached early, the asmop plus the number of
+        // asmop-less trailing cycles still to run before it completes.
+        let mut respans_in_asmop: u8 = 0;
+        let mut deferred_completion: Option<(AsmOpInfo, u8)> = None;
 
         for result in vm_state_iter {
             let state: VmState = match result {
@@ -590,13 +597,58 @@ impl MidenTracer {
                 }
             };
 
-            let asmop: Option<&AsmOpInfo> = state.asmop.as_ref();
-
-            // Skip cycles without assembly-level info.
-            let asmop = match asmop {
-                Some(a) => a,
-                None => continue,
+            // An asmop's `num_cycles` is fixed at assembly time and does
+            // not count a `RESPAN` the MAST builder later inserts between
+            // operation batches.  When a RESPAN falls inside a multi-cycle
+            // instruction (e.g. `hmerge`), `cycle_idx == num_cycles` is
+            // reached one cycle per RESPAN before the instruction's last
+            // operation, and the remaining operations run on cycles that
+            // carry no asmop at all.  Count the RESPANs seen inside the
+            // current asmop and treat the cycle after the last of those
+            // trailing operations as the asmop's final cycle, so post-op
+            // values are sampled after the instruction has finished.
+            let deferred_asmop: AsmOpInfo;
+            let (asmop, completes_deferred): (&AsmOpInfo, bool) = match state.asmop.as_ref() {
+                Some(a) => {
+                    // A new asmop starting while an earlier one still has
+                    // trailing cycles pending cannot happen (the trailing
+                    // operations precede the next asmop's first cycle);
+                    // drop the stale entry rather than misattribute it.
+                    deferred_completion = None;
+                    (a, false)
+                }
+                None => match deferred_completion.take() {
+                    Some((a, 1)) => {
+                        deferred_asmop = a;
+                        (&deferred_asmop, true)
+                    }
+                    Some((a, remaining)) => {
+                        deferred_completion = Some((a, remaining - 1));
+                        continue;
+                    }
+                    // Skip cycles without assembly-level info.
+                    None => continue,
+                },
             };
+            if !completes_deferred {
+                if asmop.cycle_idx() == 1 {
+                    respans_in_asmop = 0;
+                }
+                if matches!(state.op, Some(Operation::Respan)) {
+                    respans_in_asmop += 1;
+                }
+            }
+            let at_nominal_last = asmop.cycle_idx() == asmop.num_cycles();
+            if !completes_deferred && at_nominal_last && respans_in_asmop > 0 {
+                deferred_completion = Some((asmop.clone(), respans_in_asmop));
+            }
+            // True on the cycle after which the instruction's operations
+            // have all run.
+            let completes_asmop = completes_deferred || (at_nominal_last && respans_in_asmop == 0);
+            // One-cycle instructions are completed inside the first-cycle
+            // path below (after their step is registered); every other
+            // completion is handled here.
+            let completed_by_first_cycle_path = !completes_deferred && asmop.cycle_idx() == 1;
 
             // Capture the post-load Word from the LAST cycle of a
             // multi-cycle word-load (loc_loadw); for single-cycle
@@ -604,10 +656,7 @@ impl MidenTracer {
             // so the pending_word path covers both kinds of word
             // load.  We harvest unconditionally here -- the emission
             // happens on the next cycle_idx == 1 boundary below.
-            if asmop.cycle_idx() == asmop.num_cycles()
-                && is_word_load(asmop.op())
-                && state.stack.len() >= 4
-            {
+            if completes_asmop && is_word_load(asmop.op()) && state.stack.len() >= 4 {
                 pending_word = Some((0..4).map(|i| state.stack[i].as_int() as i64).collect());
             }
 
@@ -616,7 +665,7 @@ impl MidenTracer {
             // operand stack reflects the just-lifted felts.  The
             // pending event is drained on the next cycle_idx == 1
             // boundary (mirroring the `pending_word` path).
-            if asmop.cycle_idx() == asmop.num_cycles() {
+            if completes_asmop {
                 let op_for_capture = asmop.op();
                 if let Some(n) = parse_adv_push_count(op_for_capture) {
                     let n_us = n as usize;
@@ -656,8 +705,8 @@ impl MidenTracer {
             // cycle ran; report the slot from that state, inside the
             // step of the line that stored it. (A one-cycle store is
             // handled after its step is registered, further below.)
-            if asmop.cycle_idx() == asmop.num_cycles()
-                && asmop.cycle_idx() != 1
+            if completes_asmop
+                && !completed_by_first_cycle_path
                 && let Some(slot) = parse_loc_store(asmop.op())
             {
                 active_locals.insert(slot);
@@ -673,8 +722,7 @@ impl MidenTracer {
             }
 
             // Capture post-op operand stack at the final cycle of each asmop.
-            let is_last_cycle = asmop.cycle_idx() == asmop.num_cycles();
-            if is_last_cycle && asmop.cycle_idx() != 1 {
+            if completes_asmop && !completed_by_first_cycle_path {
                 let d = state.stack.len().min(4);
                 last_completed_stack.clear();
                 for i in 0..d {
@@ -695,7 +743,7 @@ impl MidenTracer {
             }
 
             // Only process the first cycle of each assembly instruction to avoid duplicates.
-            if asmop.cycle_idx() != 1 {
+            if completes_deferred || asmop.cycle_idx() != 1 {
                 continue;
             }
 
@@ -914,7 +962,7 @@ impl MidenTracer {
             }
 
             // -- Emit stack top values as variables --------------------------------------
-            if is_last_cycle {
+            if completes_asmop {
                 let stack_depth = state.stack.len().min(4);
                 last_completed_stack.clear();
                 for i in 0..stack_depth {
@@ -939,7 +987,11 @@ impl MidenTracer {
 
             let word_to_emit: Option<Vec<i64>> = if let Some(w) = pending_word.take() {
                 Some(w)
-            } else if is_word_load(op_str) && asmop.num_cycles() == 1 && state.stack.len() >= 4 {
+            } else if is_word_load(op_str)
+                && completes_asmop
+                && asmop.num_cycles() == 1
+                && state.stack.len() >= 4
+            {
                 Some((0..4).map(|i| state.stack[i].as_int() as i64).collect())
             } else {
                 None
@@ -984,7 +1036,8 @@ impl MidenTracer {
                 &current_bare_proc,
                 annotations,
             );
-            if asmop.num_cycles() == 1
+            if completes_asmop
+                && asmop.num_cycles() == 1
                 && let Some(slot) = parse_loc_store(op_str)
             {
                 active_locals.insert(slot);

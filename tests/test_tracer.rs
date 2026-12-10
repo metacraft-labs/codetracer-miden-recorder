@@ -2905,6 +2905,38 @@ fn step_top4(step: &serde_json::Value) -> Option<[i64; 4]> {
     Some(out)
 }
 
+/// The top-4 operand-stack view of a word `[e0, e1, e2, e3]`: Miden
+/// keeps `e3` on top, so the stack reads the word reversed.
+fn word_as_stack_top4(word: &[miden_crypto::Felt]) -> [i64; 4] {
+    assert_eq!(word.len(), 4, "a word is four felts");
+    [
+        word[3].as_int() as i64,
+        word[2].as_int() as i64,
+        word[1].as_int() as i64,
+        word[0].as_int() as i64,
+    ]
+}
+
+/// Reference post-op stack tops for `hash_primitives_test.masm`,
+/// computed with miden-crypto's RPO (not with the recorder):
+/// `hash` of the zero word, `hperm` of the all-zero 12-felt state
+/// (stack top = state[11..8]), and `hmerge` of two zero words.
+fn rpo_references_for_hash_fixture() -> ([i64; 4], [i64; 4], [i64; 4]) {
+    use miden_crypto::hash::rpo::{Rpo256, RpoDigest};
+    use miden_crypto::{Felt, ZERO};
+
+    let hash = Rpo256::hash_elements(&[ZERO; 4]);
+    let mut state = [ZERO; 12];
+    Rpo256::apply_permutation(&mut state);
+    let merge = Rpo256::merge(&[RpoDigest::default(), RpoDigest::default()]);
+    let perm_top: Vec<Felt> = state[8..12].to_vec();
+    (
+        word_as_stack_top4(hash.as_elements()),
+        word_as_stack_top4(&perm_top),
+        word_as_stack_top4(merge.as_elements()),
+    )
+}
+
 /// Locate the unique step at (`function_qualified`, `line`) and return
 /// its top-4 stack snapshot, panicking with a clear message if zero or
 /// multiple matches are found.  Used by the M10 round-2 stack-snapshot
@@ -4515,6 +4547,29 @@ fn test_hash_primitives_test_via_ct_print_full() {
             8073041323843526112,
         ],
         "post-hash_op stack at final cycle of `hash` carries the 4-felt RPO digest",
+    );
+
+    // ----- Independent RPO references (miden-crypto) -----------------
+    // The pins above were taken from the recorder's own output.  Check
+    // every hash op's post-op stack against values computed by
+    // miden-crypto's RPO implementation instead, so a recorder that
+    // samples the stack before the op has finished cannot agree with
+    // itself.  A word `[e0, e1, e2, e3]` lies on the operand stack with
+    // `e3` on top, so `stack[0..4]` is the word reversed.
+    let (hash_ref, hperm_ref, hmerge_ref) = rpo_references_for_hash_fixture();
+    assert_eq!(
+        hash_top4, hash_ref,
+        "`hash` of the zero word must equal Rpo256::hash_elements([0; 4])",
+    );
+    assert_eq!(
+        hperm_top4, hperm_ref,
+        "`hperm` of the zero state must equal Rpo256::apply_permutation",
+    );
+    assert_eq!(
+        unique_step_top4(&doc, "#exec::hmerge_op", 49),
+        hmerge_ref,
+        "`hmerge` of two zero words must equal Rpo256::merge -- the \
+         recorder must sample the stack after the op's last cycle",
     );
 
     // ----- Each hash op surfaces as exactly one Call/Return pair -----
