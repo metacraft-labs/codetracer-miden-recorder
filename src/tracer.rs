@@ -593,11 +593,11 @@ impl MidenTracer {
         // reflect the caller's pre-call operand stack rather than cycle-1
         // internal micro-ops (like `loc_store`'s `fmp` offset push).
         let mut last_completed_stack: Vec<i64> = Vec::new();
-        // RESPAN bookkeeping for the current asmop (see the loop head):
-        // how many RESPAN cycles ran inside it, and, once its nominal
-        // last cycle is reached early, the asmop plus the number of
-        // asmop-less trailing cycles still to run before it completes.
-        let mut respans_in_asmop: u8 = 0;
+        // Inserted-cycle bookkeeping for the current asmop (see the loop
+        // head): how many RESPAN / padding NOOP cycles ran inside it, and,
+        // once its nominal last cycle is reached early, the asmop plus the
+        // number of its own operations still to run before it completes.
+        let mut inserted_in_asmop: u8 = 0;
         let mut deferred_completion: Option<(AsmOpInfo, u8)> = None;
 
         for result in vm_state_iter {
@@ -609,27 +609,35 @@ impl MidenTracer {
                 }
             };
 
-            // An asmop's `num_cycles` is fixed at assembly time and does
-            // not count a `RESPAN` the MAST builder later inserts between
-            // operation batches.  When a RESPAN falls inside a multi-cycle
-            // instruction (e.g. `hmerge`), `cycle_idx == num_cycles` is
-            // reached one cycle per RESPAN before the instruction's last
-            // operation, and the remaining operations run on cycles that
-            // carry no asmop at all.  Count the RESPANs seen inside the
-            // current asmop and treat the cycle after the last of those
-            // trailing operations as the asmop's final cycle, so post-op
-            // values are sampled after the instruction has finished.
+            // An asmop's `num_cycles` is fixed at assembly time and counts
+            // only the instruction's own operations.  When the MAST builder
+            // later splits the block into operation batches, the processor
+            // runs cycles of its own inside the instruction's window: a
+            // `RESPAN` between batches, a `NOOP` after an immediate-value
+            // operation that ends an operation group, and padding `NOOP`s
+            // at the end of a batch (miden-processor 0.14
+            // `execute_op_batch`).  Each such cycle pushes one of the
+            // instruction's operations past `cycle_idx == num_cycles`, onto
+            // a cycle that carries no asmop.  Count the inserted cycles seen
+            // inside the current asmop and treat the cycle of its last own
+            // operation as its final cycle, so post-op values are sampled
+            // after the instruction has finished.
             let deferred_asmop: AsmOpInfo;
             let (asmop, completes_deferred): (&AsmOpInfo, bool) = match state.asmop.as_ref() {
                 Some(a) => {
                     // A new asmop starting while an earlier one still has
-                    // trailing cycles pending cannot happen (the trailing
-                    // operations precede the next asmop's first cycle);
-                    // drop the stale entry rather than misattribute it.
+                    // trailing operations pending cannot happen (they
+                    // precede the next asmop's first cycle); drop the stale
+                    // entry rather than misattribute it.
                     deferred_completion = None;
                     (a, false)
                 }
                 None => match deferred_completion.take() {
+                    // A further inserted cycle among the trailing ones.
+                    Some((a, remaining)) if is_inserted_cycle(state.op.as_ref(), &a) => {
+                        deferred_completion = Some((a, remaining));
+                        continue;
+                    }
                     Some((a, 1)) => {
                         deferred_asmop = a;
                         (&deferred_asmop, true)
@@ -644,19 +652,18 @@ impl MidenTracer {
             };
             if !completes_deferred {
                 if asmop.cycle_idx() == 1 {
-                    respans_in_asmop = 0;
-                }
-                if matches!(state.op, Some(Operation::Respan)) {
-                    respans_in_asmop += 1;
+                    inserted_in_asmop = 0;
+                } else if is_inserted_cycle(state.op.as_ref(), asmop) {
+                    inserted_in_asmop += 1;
                 }
             }
             let at_nominal_last = asmop.cycle_idx() == asmop.num_cycles();
-            if !completes_deferred && at_nominal_last && respans_in_asmop > 0 {
-                deferred_completion = Some((asmop.clone(), respans_in_asmop));
+            if !completes_deferred && at_nominal_last && inserted_in_asmop > 0 {
+                deferred_completion = Some((asmop.clone(), inserted_in_asmop));
             }
             // True on the cycle after which the instruction's operations
             // have all run.
-            let completes_asmop = completes_deferred || (at_nominal_last && respans_in_asmop == 0);
+            let completes_asmop = completes_deferred || (at_nominal_last && inserted_in_asmop == 0);
             // One-cycle instructions are completed inside the first-cycle
             // path below (after their step is registered); every other
             // completion is handled here.
@@ -1583,6 +1590,22 @@ fn is_word_access(op: &str) -> bool {
     ["mem_loadw", "loc_loadw", "mem_storew", "loc_storew"]
         .iter()
         .any(|base| op == *base || op.strip_prefix(base).is_some_and(|r| r.starts_with('.')))
+}
+
+/// Whether the cycle that ran `op` inside (or just after) `asmop`'s window
+/// was inserted by the processor rather than being one of the
+/// instruction's own operations.  `RESPAN` is never emitted by an
+/// instruction.  miden-assembly 0.14 emits `NOOP` only as the whole
+/// one-operation expansion of an instruction (`nop`, `add.0`, `sub.0`,
+/// `mul.1`, `div.1`, `exp.1`, a rotate or shift by 0, `breakpoint` in
+/// debug mode), so a `NOOP` inside a longer instruction's window is a
+/// group-boundary or batch-padding cycle.
+fn is_inserted_cycle(op: Option<&Operation>, asmop: &AsmOpInfo) -> bool {
+    match op {
+        Some(Operation::Respan) => true,
+        Some(Operation::Noop) => asmop.num_cycles() > 1,
+        _ => false,
+    }
 }
 
 /// Where the Word an instruction produces sits on the operand stack

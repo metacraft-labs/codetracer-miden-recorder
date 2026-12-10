@@ -7853,3 +7853,49 @@ fn test_u64_stdlib_test_two_felt_representation() {
         "the u64 value must be 2^32; got {as_u64}"
     );
 }
+
+/// A multi-operation instruction whose window the processor stretches
+/// with cycles of its own (a `NOOP` after an immediate value that ends an
+/// operation group, padding `NOOP`s at a batch end, a `RESPAN` between
+/// batches) still records its after-state.  Moving the instruction
+/// through every position of the first two 72-operation batches with a
+/// run of `dup`s lands it on each of those boundaries; the word push must
+/// always show all four of its elements (`[e0..e3]` is pushed with e3 on
+/// top), and the four single pushes all of theirs.
+#[test]
+fn test_multi_cycle_push_after_inserted_cycles_samples_after_state() {
+    let mut wrong = Vec::new();
+    for k in 0..=75usize {
+        let dups = if k == 0 {
+            "nop".to_string()
+        } else {
+            vec!["dup"; k].join(" ")
+        };
+        for (push, expected) in [
+            (
+                "push.0x0a000000000000000b000000000000000c000000000000000d00000000000000",
+                [13, 12, 11, 10],
+            ),
+            ("push.100.200.300.400", [400, 300, 200, 100]),
+        ] {
+            let source = format!("begin\n    push.5\n    {dups}\n    {push}\n    dropw\nend\n");
+            let Some(doc) = record_source_and_dump(
+                "test_multi_cycle_push_after_inserted_cycles_samples_after_state",
+                "inserted_cycles.masm",
+                &source,
+            ) else {
+                return;
+            };
+            let got = final_top4(the_step(&doc, "#exec::#main", 4));
+            if got != expected {
+                wrong.push(format!("{k} dups then `{push}`: {got:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of 152 positions sampled the push before it finished:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
