@@ -5731,7 +5731,9 @@ fn test_merkle_tree_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(39), "steps; counts={counts}");
+    // Line 103, `dropw drop drop dropw`, is one step: its second `dropw`
+    // is a different instruction from the first, not a loop iteration.
+    assert_eq!(counts["steps"].as_u64(), Some(38), "steps; counts={counts}");
     // Includes the `<toplevel>` root frame `start` opens — see the note above.
     assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
@@ -5741,9 +5743,9 @@ fn test_merkle_tree_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 39 step + 5 call_entry + 5 call_exit = 49.
+    // 38 step + 5 call_entry + 5 call_exit = 48.
     // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 49, "events.len()");
+    assert_eq!(events.len(), 48, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
@@ -6670,6 +6672,300 @@ end
     );
 }
 
+// ---------------------------------------------------------------------------
+// u64_stdlib_test.masm -- std::math::u64 on two-felt-wide u64 values
+// ---------------------------------------------------------------------------
+
+/// The `(function, depth)` of every call_entry, in trace order.
+fn call_entries_with_depth(doc: &serde_json::Value) -> Vec<(String, i64)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                e["depth"].as_i64().expect("depth"),
+            )
+        })
+        .collect()
+}
+
+/// Records `u64_stdlib_test.masm`: six fixture procedures, each calling
+/// one `std::math::u64` procedure on operands that cross the 32-bit limb
+/// boundary, then sampling the result on its own trailing line.  Pins
+/// the function table, the call tree, every result limb pair and the
+/// advice reads `u64::div` performs.
+///
+/// RECORDER BUG (stdlib inversion): `wrapping_add` is
+/// `exec.overflowing_add drop`; the assembler inlines the callee, so
+/// `overflowing_add`'s instructions run before any of `wrapping_add`'s
+/// and the recorder nests `wrapping_add` (depth 4) under
+/// `overflowing_add` (depth 3).  The recorder has no call graph for
+/// stdlib modules to put them the right way round.  The spec-correct
+/// tree is pinned by the `#[ignore]`d
+/// `test_u64_stdlib_test_stdlib_nesting_follows_source`.
+///
+/// RECORDER BUG (stdlib lines): steps inside stdlib procedures carry the
+/// line number of the stdlib source but the path of the fixture, so they
+/// point at unrelated fixture lines.  The spec-correct attribution is
+/// pinned by the `#[ignore]`d
+/// `test_u64_stdlib_test_stdlib_steps_not_attributed_to_fixture`.
+#[test]
+fn test_u64_stdlib_test_via_ct_print_full() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_u64_stdlib_test_via_ct_print_full",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    // The two-felt u64 values are recorded limb by limb, as felt Ints.
+    assert_all_values_are_int(&doc);
+
+    let mut functions = function_table(&doc);
+    functions.sort_unstable();
+    assert_eq!(
+        functions,
+        vec![
+            "#exec::#main",
+            "#exec::add_carry",
+            "#exec::div_by_two",
+            "#exec::eq_same",
+            "#exec::lt_across_limbs",
+            "#exec::mul_wide",
+            "#exec::sub_borrow",
+            "<toplevel>", // root frame opened by `start`
+            "std::math::u64::div",
+            "std::math::u64::eq",
+            "std::math::u64::gt",
+            "std::math::u64::lt",
+            "std::math::u64::overflowing_add",
+            "std::math::u64::wrapping_add",
+            "std::math::u64::wrapping_mul",
+            "std::math::u64::wrapping_sub",
+        ],
+        "every fixture procedure and every stdlib procedure that runs, \
+         under its module-qualified name"
+    );
+
+    let counts = &doc["counts"];
+    assert_eq!(counts["steps"].as_u64(), Some(29), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(16), "calls; counts={counts}");
+    assert_eq!(
+        counts["io_events"].as_u64(),
+        Some(2),
+        "io_events; counts={counts}"
+    );
+    // 29 step + 16 call_entry + 16 call_exit + 2 io = 63.
+    assert_eq!(doc["events"].as_array().expect("events").len(), 63);
+
+    let entry = |f: &str, d: i64| (f.to_string(), d);
+    assert_eq!(
+        call_entries_with_depth(&doc),
+        vec![
+            entry("<toplevel>", 0),
+            entry("#exec::#main", 1),
+            entry("#exec::add_carry", 2),
+            // RECORDER BUG (stdlib inversion, see above): the caller
+            // `wrapping_add` is nested under its inlined callee.
+            entry("std::math::u64::overflowing_add", 3),
+            entry("std::math::u64::wrapping_add", 4),
+            entry("#exec::sub_borrow", 2),
+            entry("std::math::u64::wrapping_sub", 3),
+            entry("#exec::mul_wide", 2),
+            entry("std::math::u64::wrapping_mul", 3),
+            entry("#exec::div_by_two", 2),
+            entry("std::math::u64::div", 3),
+            // `u64::div` checks the remainder with `exec.gt`.
+            entry("std::math::u64::gt", 4),
+            entry("#exec::lt_across_limbs", 2),
+            entry("std::math::u64::lt", 3),
+            entry("#exec::eq_same", 2),
+            entry("std::math::u64::eq", 3),
+        ],
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        [
+            "std::math::u64::wrapping_add",
+            "std::math::u64::overflowing_add",
+            "#exec::add_carry",
+            "std::math::u64::wrapping_sub",
+            "#exec::sub_borrow",
+            "std::math::u64::wrapping_mul",
+            "#exec::mul_wide",
+            "std::math::u64::gt",
+            "std::math::u64::div",
+            "#exec::div_by_two",
+            "std::math::u64::lt",
+            "#exec::lt_across_limbs",
+            "std::math::u64::eq",
+            "#exec::eq_same",
+            "#exec::#main",
+            "<toplevel>",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+
+    // Each fixture procedure records two steps: its operand line, whose
+    // four pushes are one step even where a push repeats (`push.0 push.1
+    // push.1 push.0`), and its trailing `dup drop` line, sampled after
+    // the stdlib call returned.  The result sits on top, above the
+    // results of the earlier procedures.
+    for (f, operand_line, result_line, operands, result) in [
+        (
+            "#exec::add_carry",
+            24,
+            26,
+            [0, 1, 0, 4294967295],
+            [1, 0, 0, 0],
+        ),
+        (
+            "#exec::sub_borrow",
+            30,
+            32,
+            [0, 1, 1, 0],
+            [0, 4294967295, 1, 0],
+        ),
+        (
+            "#exec::mul_wide",
+            36,
+            38,
+            [0, 4294967295, 0, 4294967295],
+            [4294967294, 1, 0, 4294967295],
+        ),
+        (
+            "#exec::div_by_two",
+            42,
+            44,
+            [0, 2, 1, 0],
+            [0, 2147483648, 4294967294, 1],
+        ),
+        (
+            "#exec::lt_across_limbs",
+            48,
+            50,
+            [0, 4294967295, 1, 0],
+            [0, 0, 2147483648, 4294967294],
+        ),
+        (
+            "#exec::eq_same",
+            54,
+            56,
+            [1, 5, 1, 5],
+            [1, 0, 0, 2147483648],
+        ),
+    ] {
+        let steps = steps_in(&doc, f);
+        assert_eq!(
+            steps
+                .iter()
+                .map(|s| s["line"].as_i64().expect("line"))
+                .collect::<Vec<_>>(),
+            vec![operand_line, result_line],
+            "{f}: one step per source line"
+        );
+        assert_eq!(
+            final_top4(steps[0]),
+            operands,
+            "{f}: operands [b_hi, b_lo, a_hi, a_lo]"
+        );
+        assert_eq!(final_top4(steps[1]), result, "{f}: result on top");
+    }
+
+    // `u64::div` takes the quotient and the remainder from the advice
+    // provider: quotient 2^31 = [hi 0, lo 2147483648], remainder 0.
+    let reads: Vec<(&str, &str)> = doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["text"].as_str().expect("text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        vec![
+            (
+                "Read",
+                "advice_read offset=0 kind=adv_push count=2 values=[0, 2147483648]"
+            ),
+            (
+                "Read",
+                "advice_read offset=2 kind=adv_push count=2 values=[0, 0]"
+            ),
+        ],
+    );
+}
+
+/// Spec-correct twin of the stdlib-inversion RECORDER BUG: a caller is
+/// entered before the procedure it calls, so `wrapping_add` (which calls
+/// `overflowing_add`) sits between `add_carry` and `overflowing_add`.
+#[test]
+#[ignore = "RECORDER BUG: an inlined stdlib callee that runs first is entered before its stdlib caller"]
+fn test_u64_stdlib_test_stdlib_nesting_follows_source() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_u64_stdlib_test_stdlib_nesting_follows_source",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+    let entries = call_entries_with_depth(&doc);
+    assert_eq!(
+        entries[2..5].to_vec(),
+        vec![
+            ("#exec::add_carry".to_string(), 2),
+            ("std::math::u64::wrapping_add".to_string(), 3),
+            ("std::math::u64::overflowing_add".to_string(), 4),
+        ],
+    );
+}
+
+/// Spec-correct twin of the stdlib-lines RECORDER BUG: a step inside a
+/// stdlib procedure does not point into the fixture's source file.
+#[test]
+#[ignore = "RECORDER BUG: stdlib steps carry stdlib line numbers under the fixture's path"]
+fn test_u64_stdlib_test_stdlib_steps_not_attributed_to_fixture() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_u64_stdlib_test_stdlib_steps_not_attributed_to_fixture",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+    let fixture = source_path.to_string_lossy().to_string();
+    let misattributed: Vec<(String, i64)> = doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| {
+            e["kind"] == "step"
+                && e["function"]
+                    .as_str()
+                    .is_some_and(|f| f.starts_with("std::"))
+                && e["path"].as_str() == Some(fixture.as_str())
+        })
+        .map(|e| {
+            (
+                e["function"].as_str().unwrap_or_default().to_string(),
+                e["line"].as_i64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        misattributed.is_empty(),
+        "stdlib steps recorded against the fixture: {misattributed:?}"
+    );
+}
+
 // ===========================================================================
 // Construct-coverage claims: one test per claim
 // ===========================================================================
@@ -7485,4 +7781,38 @@ fn test_mast_inlining_test_full_chain_recorded() {
             pair[1]["function"], pair[0]["function"]
         );
     }
+}
+
+// ---- u64_stdlib_test.masm ------------------------------------------------
+
+/// A u64 result is recorded as one value, either a `BigInt` or a struct
+/// of its two felt limbs, not only as two unrelated felts.  The milestone
+/// allows either form; the test accepts both.
+#[test]
+#[ignore = "u64 values are recorded only as their two separate felt limbs"]
+fn test_u64_stdlib_test_two_felt_representation() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_u64_stdlib_test_two_felt_representation",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+    // `add_carry` computes 0xFFFF_FFFF + 1 = 2^32: limbs hi 1, lo 0.
+    let step = the_step(&doc, "#exec::add_carry", 26);
+    let as_u64 = step["vars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| &v["value"])
+        .find(|v| match v["kind"].as_str() {
+            Some("BigInt") => true,
+            Some("Struct") => v["field_values"].as_array().is_some_and(|f| f.len() == 2),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("no u64 value recorded at the add result; step: {step}"));
+    let text = as_u64.to_string();
+    assert!(
+        text.contains("4294967296") || (text.contains("\"i\":1") && text.contains("\"i\":0")),
+        "the u64 value must be 2^32; got {as_u64}"
+    );
 }
