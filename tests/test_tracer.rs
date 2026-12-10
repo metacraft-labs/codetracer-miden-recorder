@@ -5163,6 +5163,52 @@ fn test_falcon_signature_test_via_ct_print_full() {
         "no io error events expected when verify succeeds; got {error_events:?}",
     );
 
+    // ----- Advice events: the signature lookup and its reads ----------
+    // `verify` looks the signature up under SIG_KEY (the stack holds the
+    // key's last felt on top) and then reads it off the advice stack.
+    let lookups = io_texts(&doc, "advice_lookup");
+    assert_eq!(lookups.len(), 1, "one signature lookup: {lookups:?}");
+    let key_text: Vec<String> = key_felts
+        .iter()
+        .rev()
+        .map(|f| (f.as_int() as i64).to_string())
+        .collect();
+    assert!(
+        lookups[0].starts_with(&format!(
+            "advice_lookup key=[{}] count={} values=[",
+            key_text.join(", "),
+            signature.len()
+        )),
+        "signature lookup: {}",
+        &lookups[0][..lookups[0].len().min(200)]
+    );
+    // Every read starts where the previous ones stopped.  Together they
+    // consume the signature the lookup pushed (tau 2, h 512, s2 512,
+    // pi 1024 and nonce 8 felts) plus, for each of the 512 coefficients
+    // `mod_12289` reduces, the quotient and remainder
+    // `adv.push_falcon_div` pushed (3 felts).
+    let mut consumed = 0usize;
+    for read in io_texts(&doc, "advice_read") {
+        let field = |name: &str| -> usize {
+            read.split(' ')
+                .find_map(|w| w.strip_prefix(name))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("{name} in {read}"))
+        };
+        assert_eq!(field("offset="), consumed, "{read}");
+        consumed += field("count=");
+    }
+    assert_eq!(
+        signature.len(),
+        2 + 512 + 512 + 1024 + 8,
+        "signature layout"
+    );
+    assert_eq!(
+        consumed,
+        signature.len() + 512 * 3,
+        "felts read off the advice stack"
+    );
+
     // ----- Function table contains the expected stdlib procs ---------
     // The Falcon `verify` invokes a fixed cluster of helper procs
     // from `std::crypto::dsa::rpo_falcon512` and `std::math::u64`
@@ -8211,4 +8257,50 @@ fn test_shared_inlined_callee_nests_under_each_caller() {
         .map(|s| s["depth"].as_i64().expect("depth"))
         .collect();
     assert_eq!(h_depths, [3, 3], "h runs one level below a and b");
+}
+
+/// RECORDER BUG, same class as
+/// `test_shared_inlined_callee_nests_under_each_caller`: `c` runs first
+/// thing in `a`, so it is entered before `a`, under `#main`; `a` and then
+/// `b` are opened above it, and when they return execution lands back
+/// in the `c` frame that already ran.  Spec-correct twin: `#main` calls
+/// `a`, which calls `c`; then `b`, which calls `a`, which calls `c`.
+#[test]
+#[ignore = "RECORDER BUG: an inlined callee that runs first is entered before its caller, and later returns land in its finished frame"]
+fn test_inlined_callee_frames_close_before_their_callers() {
+    let source = "proc.c.0\n    push.1 drop\nend\n\n\
+                  proc.a.0\n    exec.c\n    push.2 drop\nend\n\n\
+                  proc.b.0\n    push.3 drop\n    exec.a\n    push.4 drop\nend\n\n\
+                  begin\n    push.0\n    exec.a\n    exec.b\n    drop\nend\n";
+    let Some(doc) = record_source_and_dump(
+        "test_inlined_callee_frames_close_before_their_callers",
+        "inlined_callee_frames.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        observed_call_sequence(&doc),
+        [
+            "<toplevel>",
+            "#exec::#main",
+            "#exec::a",
+            "#exec::c",
+            "#exec::b",
+            "#exec::a",
+            "#exec::c"
+        ]
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        [
+            "#exec::c",
+            "#exec::a",
+            "#exec::c",
+            "#exec::a",
+            "#exec::b",
+            "#exec::#main",
+            "<toplevel>"
+        ]
+    );
 }

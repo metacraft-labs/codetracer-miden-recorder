@@ -22,8 +22,8 @@ end
 
 begin
     # Leading push so #main is the first observed asmop context
-    # (otherwise the recorder cannot synthesise a register_call
-    # for the leaf -- the static chain length is only 2).
+    # and the step attribution starts in #main itself rather than
+    # in the leaf the chain pre-pass would enter first.
     push.0
     exec.word_local
     drop drop

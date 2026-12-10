@@ -41,10 +41,10 @@ end
 
 begin
     # A leading `push.0` keeps `#main` as the first observed
-    # asmop context so the recorder synthesises the main-call
-    # frame; otherwise the begin-block dispatches straight into
-    # `repeat_four` and the recorder cannot disambiguate the
-    # leaf from `#main` (the static chain length is only 2).
+    # asmop context, so `#main` runs an instruction of its own
+    # before the begin-block dispatches into `repeat_four`
+    # (otherwise the chain pre-pass enters `#main` and the leaf
+    # together, on the leaf's first instruction).
     push.0
     exec.repeat_four
     exec.while_four

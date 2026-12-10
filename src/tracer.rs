@@ -1611,9 +1611,10 @@ fn is_word_access(op: &str) -> bool {
 /// was inserted by the processor rather than being one of the
 /// instruction's own operations.  `RESPAN` is never emitted by an
 /// instruction.  miden-assembly 0.14 emits `NOOP` only as the whole
-/// one-operation expansion of an instruction (`nop`, `add.0`, `sub.0`,
-/// `mul.1`, `div.1`, `exp.1`, a rotate or shift by 0, `breakpoint` in
-/// debug mode), so a `NOOP` inside a longer instruction's window is a
+/// one-operation expansion of an instruction (`nop`, `exp.1`, and in
+/// debug mode `breakpoint`; `add.0`, `mul.1`, a rotate or shift by 0 and
+/// similar identities emit a `NOOP` too but carry no asmop of their
+/// own), so a `NOOP` inside a longer instruction's window is a
 /// group-boundary or batch-padding cycle.
 fn is_inserted_cycle(op: Option<&Operation>, asmop: &AsmOpInfo) -> bool {
     match op {
