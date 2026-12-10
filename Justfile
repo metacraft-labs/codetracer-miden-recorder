@@ -13,6 +13,7 @@ build-release:
 test:
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
+  bash tests/verify-cli-convention-honours-cargo-target-dir.sh
 
 t: test
 
@@ -24,6 +25,9 @@ verify-dev-shell-darwin:
 
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
+
+verify-cli-convention-target-dir:
+  bash tests/verify-cli-convention-honours-cargo-target-dir.sh
 
 lint:
   cargo fmt --check
