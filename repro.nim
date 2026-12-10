@@ -245,10 +245,10 @@ package codetracer_miden_recorder:
     # modelled as its own ``sh.shell`` execute edge rather than dropped —
     # reproducing the repo's full ``just test`` set. The script itself
     # does ``cargo build --locked --quiet`` (a no-op once the recorder is
-    # built), then runs the freshly-built debug binary at
-    # ``target/debug/codetracer-miden-recorder``; ``after`` the cargo
-    # test-build edge guarantees that binary exists before the script
-    # runs. Non-cacheable: the script inspects a runtime binary via
+    # built), then runs the recorder through ``cargo run --locked --quiet
+    # --bin codetracer-miden-recorder``, so it finds it in whatever target
+    # directory Cargo used; ``after`` the cargo test-build edge guarantees
+    # that binary exists before the script runs. Non-cacheable: the script inspects a runtime binary via
     # automatic monitoring and asserts on ``--help`` text, so it is
     # re-run every ``repro test`` pass (matching ``just test``).
     let cliVerify = shell(
