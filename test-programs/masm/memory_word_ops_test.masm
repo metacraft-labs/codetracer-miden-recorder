@@ -39,6 +39,13 @@ proc.word_reader.0
     mem_loadw
 end
 
+# `mem_load` reads the single felt at address 200: the Word's element 0,
+# the felt pushed first (1).  It is recorded as a plain felt, not a Word.
+proc.low_reader.0
+    push.200
+    mem_load
+end
+
 begin
     # Leading push so #main is the first observed asmop context
     # and the recorder synthesises a register_call for it.  Same
@@ -50,6 +57,7 @@ begin
     push.0
     exec.word_writer
     exec.word_reader
-    drop
+    exec.low_reader
+    drop drop
     dropw
 end

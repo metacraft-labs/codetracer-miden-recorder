@@ -178,10 +178,8 @@ where
                     proc_stack.push(name.clone());
                 }
             }
-            TraceLowLevelEvent::Return(_) => {
-                if proc_stack.len() > 1 {
-                    proc_stack.pop();
-                }
+            TraceLowLevelEvent::Return(_) if proc_stack.len() > 1 => {
+                proc_stack.pop();
             }
             _ => {}
         }
@@ -1432,13 +1430,10 @@ fn test_control_flow_repeat_emits_step_per_iteration() {
 // ---------------------------------------------------------------------------
 
 /// Records `nested_calls_test.masm`.  The source defines a 4-deep
-/// chain `compute → outer → middle → inner` returning 113.  RECORDER
-/// BUG: only `middle`, `outer`, `#main` are registered as functions
-/// and there are only 3 call_entry events — the recorder collapses
-/// adjacent calls into the same context_name when the asmop's
-/// context_name happens to equal the parent's.  The
-/// spec-compliant 4-deep nesting is captured by the
-/// `#[ignore]`d sibling test.
+/// chain `compute → outer → middle → inner` returning 113.  The
+/// assembler inlines every `exec`, so the first asmop already runs in
+/// `inner`; the recorder's `chain_from_main` pre-pass enters `#main`
+/// and every inlined caller, and the trace pins that full chain.
 #[test]
 fn test_nested_calls_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1485,16 +1480,16 @@ fn test_nested_calls_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(5), "steps; counts={counts}");
-    // 4 calls = compute + outer + middle + inner — every level of the
-    // 4-deep chain (the assembler inlines the wrappers but the
-    // recorder's static-source pre-pass synthesises a `register_call`
-    // for each ancestor of the first observed context, see
-    // `MidenTracer::process_vm_states`'s `chain_from_main` block).
-    // `#main` is NOT a call_entry: it surfaces only for the cleanup
-    // `drop` and the special drain branch closes the inlined chain
-    // back to toplevel without emitting a `register_call(#main)`.
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    // 5 program calls = #main + compute + outer + middle + inner — every
+    // level of the 4-deep chain plus the entry procedure (the assembler
+    // inlines the wrappers, so the recorder's static-source pre-pass
+    // synthesises a `register_call` for each ancestor of the first observed
+    // context, `#main` included; see `MidenTracer::process_vm_states`'s
+    // `chain_from_main` block).  `#main` is entered once, before `compute`,
+    // and control returning to it for the cleanup `drop` closes `outer` and
+    // the inlined `compute` instead of opening a second `#main` frame.
+    // Plus the `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1502,29 +1497,25 @@ fn test_nested_calls_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 5 step + 5 call_entry + 5 call_exit = 15.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 15, "events.len()");
+    // 5 step + 6 call_entry + 6 call_exit = 17.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 17, "events.len()");
 
     // Both call_entry and call_exit appear in entry-key order
     // (outermost first) after upstream codetracer-trace-format-nim
     // eec665b ("CTFS-M-CallKeyOrder: allocate call_key at call entry").
     // The recorder's chain-synthesis pre-pass (see
     // `MidenTracer::process_vm_states`'s `chain_from_main` branch)
-    // registers `compute`, `outer`, `middle`, `inner` in that order at
-    // step 0 BEFORE the first emitted step, so the writer assigns
-    // call_keys 0..3 to that sequence.  Every frame stays open until
-    // the end-of-trace drain (#main never re-surfaces here because the
-    // synthesised-chain branch closes the inlined chain back to
-    // toplevel without reopening #main), so all four exit_steps land
-    // on the final step and ct-print emits both entries and exits in
-    // call_key (entry) order: compute → outer → middle → inner.
+    // registers `#main`, `compute`, `outer`, `middle`, `inner` in that
+    // order BEFORE the first program step, so the writer assigns them
+    // consecutive call_keys after `<toplevel>`.
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
             // The `<toplevel>` root frame `start` opens is entered before
             // the program runs — see the note above.
             "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
             "#exec::compute".to_string(),
             "#exec::outer".to_string(),
             "#exec::middle".to_string(),
@@ -1536,15 +1527,13 @@ fn test_nested_calls_test_via_ct_print_full() {
     // walks step-by-step and at each step emits the call_exits whose
     // `exit_step` matches, LIFO-sorted `(exit_step ASC, call_key DESC)`
     // per 2cd1a10 ("LIFO ordering for same-step call_exit events").
-    // Here the natural-return branch closes `inner` at its step and
-    // `middle` at the next, then the synthesised-chain-end branch
-    // (transition to #main at the final `drop`) calls `register_return`
-    // twice in quick succession — so `outer` (key 1) and `compute`
-    // (key 0) BOTH share the same final `exit_step`.  The LIFO tie-break
-    // (call_key DESC) now emits `outer` before `compute`.  Net order is
-    // `[inner, middle, outer, compute]` — the exact reverse of the entry
-    // order, i.e. true LIFO.  See `MidenTracer::process_vm_states`'s
-    // synthesised_chain_leaf branch (src/tracer.rs ~line 587).
+    // Here the return path closes `inner` at its step and `middle` at
+    // the next; when control comes back to `#main` for the final `drop`
+    // it unwinds the caller stack down to `#main`, closing `outer` and
+    // the inlined `compute` (whose own exit never surfaces) at the same
+    // `exit_step`.  The LIFO tie-break (call_key DESC) emits `outer`
+    // before `compute`; `#main` closes at the end-of-trace drain.  Net
+    // order is the exact reverse of the entry order, i.e. true LIFO.
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
@@ -1552,6 +1541,7 @@ fn test_nested_calls_test_via_ct_print_full() {
             "#exec::middle".to_string(),
             "#exec::outer".to_string(),
             "#exec::compute".to_string(),
+            "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
@@ -1605,12 +1595,12 @@ fn test_nested_calls_full_chain_registered() {
             "expected function `{want}` in registered table; got {functions:?}"
         );
     }
-    // 4 program calls (compute → outer → middle → inner) + the
+    // 5 program calls (#main → compute → outer → middle → inner) + the
     // `<toplevel>` root frame.
     assert_eq!(
         observed_call_sequence(&doc).len(),
-        5,
-        "expected 5 call_entry events: <toplevel> + compute → outer → middle → inner"
+        6,
+        "expected 6 call_entry events: <toplevel> + #main → compute → outer → middle → inner"
     );
 }
 
@@ -1659,8 +1649,12 @@ fn test_memory_ops_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
+    // 3 program calls: #main, then its two callees mem_writer and
+    // mem_reader.  The first asmop runs inside `mem_writer` (the assembler
+    // inlined `#main`'s `exec`), so the recorder's `chain_from_main`
+    // pre-pass enters `#main` first and `mem_writer` under it.
+    // Plus the `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1668,32 +1662,49 @@ fn test_memory_ops_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 13 step + 3 call_entry + 3 call_exit = 19.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 19, "events.len()");
+    // 13 step + 4 call_entry + 4 call_exit = 21.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 21, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
         // `<toplevel>` is the root frame `start` opens, entered first — see the note above.
         vec![
             "<toplevel>".to_string(),
-            "#exec::mem_reader".to_string(),
             "#exec::#main".to_string(),
+            "#exec::mem_writer".to_string(),
+            "#exec::mem_reader".to_string(),
         ],
     );
-    // call_exit ordering is LIFO after upstream codetracer-trace-format-nim
-    // 2cd1a10 ("LIFO ordering for same-step call_exit events"): both
-    // exits drain at the same final `exit_step`, so ct-print's
-    // `(exit_step ASC, call_key DESC)` tie-break emits the higher
-    // call_key first.  In this recorder's call tree `#main` carries the
-    // higher key (1) as the inner frame of the `mem_reader` root
-    // (see `observed_call_sequence` above), so it exits before
-    // `mem_reader` (key 0).
+    // Both procedures are callees of `#main` (depth 1), so both sit at depth 2.
+    let entry_depths: Vec<(String, i64)> = events
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .map(|e| {
+            (
+                e["function"].as_str().unwrap_or_default().to_string(),
+                e["depth"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entry_depths,
+        vec![
+            ("<toplevel>".to_string(), 0),
+            ("#exec::#main".to_string(), 1),
+            ("#exec::mem_writer".to_string(), 2),
+            ("#exec::mem_reader".to_string(), 2),
+        ],
+    );
+    // `mem_writer` returns when control moves on to its sibling
+    // `mem_reader`, `mem_reader` when control comes back to `#main`, and
+    // `#main` then `<toplevel>` close at the end-of-trace drain.
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
-            "#exec::#main".to_string(),
+            "#exec::mem_writer".to_string(),
             "#exec::mem_reader".to_string(),
+            "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
@@ -1826,8 +1837,11 @@ fn test_assertions_pass_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(6), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
+    // `#main` and its callee `checks` (entered through the recorder's
+    // `chain_from_main` pre-pass, because the assembler inlined the `exec`
+    // and the first asmop already runs inside `checks`), plus the
+    // `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1835,9 +1849,25 @@ fn test_assertions_pass_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 6 step + 2 call_entry + 2 call_exit = 10.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 10, "events.len()");
+    // 6 step + 3 call_entry + 3 call_exit = 12.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 12, "events.len()");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::checks".to_string(),
+        ],
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        vec![
+            "#exec::checks".to_string(),
+            "#exec::#main".to_string(),
+            "<toplevel>".to_string(),
+        ],
+    );
 
     // ----- The 999 marker must appear as stack[0] in the post-asserts step
     // After all three assertions and `push.999`, the next snapshotted
@@ -1898,8 +1928,10 @@ fn test_assertions_pass_checks_registered() {
 ///   Cardano / Fuel / PolkaVM).
 /// * Emit exactly one `Error` event with the literal "assertion
 ///   failed" payload.
-/// * Emit no `call_entry` events (the recorder doesn't have time to
-///   observe a context_name transition before the VM aborts).
+/// * Enter `#main` and `boom` (the first asmop already runs inside
+///   `boom`, so the recorder's `chain_from_main` pre-pass enters its
+///   inlined caller `#main` first) and close both when the trace is
+///   finalised after the abort.
 #[test]
 fn test_assertion_fail_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1913,13 +1945,12 @@ fn test_assertion_fail_test_via_ct_print_full() {
     assert_step_indices_monotonic(&doc);
     assert_all_values_are_int(&doc);
 
-    // The recorder registers every procedure whose `context_name`
-    // surfaces during execution.  `boom` is the first (and only)
-    // context observed before the deliberate `assert` aborts the VM
-    // mid-procedure, so it appears in the function table.  `#main` is
-    // *not* registered because the failing `assert` aborts before
-    // control ever returns to it — same convention as Cairo's
-    // CairoPanic recording (partial trace stops at the panic frame).
+    // `boom` is the first context observed before the deliberate
+    // `assert` aborts the VM mid-procedure.  The assembler inlined
+    // `#main`'s `exec.boom`, so the recorder's `chain_from_main`
+    // pre-pass registers `#main` as `boom`'s caller (after `boom`
+    // itself, whose id is allocated first).  The partial trace stops at
+    // the failing frame, as Cairo's CairoPanic recording does.
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
@@ -1931,15 +1962,15 @@ fn test_assertion_fail_test_via_ct_print_full() {
         // This table is compared in writer-assignment order, so the
         // `<toplevel>` root frame `start` opens comes first — see the
         // note above.
-        vec!["<toplevel>", "#exec::boom"],
+        vec!["<toplevel>", "#exec::boom", "#exec::#main"],
         "failing assert should still register the calling procedure; \
          got {functions:?}"
     );
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(2), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(1), "calls; counts={counts}");
+    // `#main`, `boom` and the `<toplevel>` root frame `start` opens.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(1),
@@ -1947,9 +1978,23 @@ fn test_assertion_fail_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 2 step + 1 call + 1 exit + 1 io = 5 events.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 5, "events.len()");
+    // 2 step + 3 call_entry + 3 call_exit + 1 io = 9 events.
+    assert_eq!(events.len(), 9, "events.len()");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::boom".to_string(),
+        ],
+    );
+    // The failing step is `boom`'s, not `<toplevel>`'s.
+    let failing_step = events
+        .iter()
+        .find(|e| e["kind"] == "step" && e["line"].as_i64() == Some(11))
+        .expect("expected the step of the failing `assert` at line 11");
+    assert_eq!(failing_step["function"].as_str(), Some("#exec::boom"));
+    assert_eq!(failing_step["depth"].as_i64(), Some(2));
 
     // ----- The single io_event must be an `Error` carrying the
     // canonical "assertion failed" payload from the Miden VM.
@@ -2063,8 +2108,10 @@ fn test_stack_manip_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
+    // `#main` and its callee `shuffle` (entered through the recorder's
+    // `chain_from_main` pre-pass: the first asmop already runs inside the
+    // inlined `shuffle`), plus the `<toplevel>` root frame `start` opens.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2072,9 +2119,17 @@ fn test_stack_manip_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 13 step + 2 call_entry + 2 call_exit = 17.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 17, "events.len()");
+    // 13 step + 3 call_entry + 3 call_exit = 19.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 19, "events.len()");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::shuffle".to_string(),
+        ],
+    );
 
     // ----- Initial 4-deep build: stack[0..4] = [4,3,2,1] at line 10 ---
     // After `push.1 push.2 push.3 push.4` the recorder snapshots the
@@ -2115,10 +2170,9 @@ fn test_stack_manip_test_via_ct_print_full() {
     // `stack[0] == 777` at the line-32 step.
     //
     // NOTE: 777 does NOT resurface in `#main`.  `shuffle` is the first
-    // observed context, so — per the module-level RECORDER BUG note —
-    // the recorder registers it in the function table but never emits a
-    // `call_entry`/step-attribution for it; its steps decode with a
-    // null `function`.  `#main` is only observed at the trailing `drop`
+    // observed context, so the recorder enters `#main` and `shuffle`
+    // through its `chain_from_main` pre-pass and attributes the push.777
+    // step to `shuffle`.  `#main` is only observed at the trailing `drop`
     // (line 37), by which cycle 777 has already been dropped
     // (`stack[0] == 0`).  Miden leaves the callee result on the shared
     // operand stack, but the recorder synthesises no return-boundary
@@ -2179,8 +2233,8 @@ fn test_stack_manip_shuffle_registered() {
 
 /// Records `mast_inlining_test.masm` and pins the recorder's
 /// observed shape: 6 functions registered (5 user procs + #main),
-/// 5 call_entry events for `leaf -> one -> two -> three ->
-/// wrapper`, and the leaf-most propagation `1+2+3=6`,
+/// 6 program call_entry events for `#main -> wrapper -> three -> two
+/// -> one -> leaf`, and the leaf-most propagation `1+2+3=6`,
 /// `6+10=16`, `16+100=116`, `116+1000=1116`, `1116+11=1127`.
 ///
 /// This is the close-out test for the static-decl pre-pass added
@@ -2225,8 +2279,9 @@ fn test_mast_inlining_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
+    // `#main` + the five inlined procedures, plus the `<toplevel>` root
+    // frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2234,25 +2289,24 @@ fn test_mast_inlining_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 7 step + 6 call_entry + 6 call_exit = 19.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 19, "events.len()");
+    // 7 step + 7 call_entry + 7 call_exit = 21.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 21, "events.len()");
 
     // Both call_entry and call_exit appear in entry-key order
     // (outermost first) after upstream codetracer-trace-format-nim
     // eec665b ("CTFS-M-CallKeyOrder: allocate call_key at call entry").
-    // The chain-synthesis pre-pass registers `wrapper`, `three`,
-    // `two`, `one`, `leaf` (in that source-walk order) before the
-    // first step, so the writer assigns call_keys 0..4 to the
-    // outermost→innermost sequence.  All five frames stay open until
-    // the end-of-trace drain, share the same exit_step, and ct-print
-    // emits both entries and exits in call_key (entry) order.
+    // The chain-synthesis pre-pass registers `#main`, `wrapper`,
+    // `three`, `two`, `one`, `leaf` (in that source-walk order) before
+    // the first program step, so the writer assigns consecutive
+    // call_keys to the outermost→innermost sequence.
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
             // The `<toplevel>` root frame `start` opens is entered before
             // the program runs — see the note above.
             "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
             "#exec::wrapper".to_string(),
             "#exec::three".to_string(),
             "#exec::two".to_string(),
@@ -2262,11 +2316,11 @@ fn test_mast_inlining_test_via_ct_print_full() {
     );
     // Exit sequence under eec665b: each natural return fires at a
     // distinct step (leaf returns at step 0, one at step 1, two at
-    // step 2, three at step 3, wrapper at step 4 via the synthesised-
-    // chain-end transition to #main).  Because every exit_step is
-    // unique here, the per-step emission yields strict LIFO order
-    // (innermost first) WITHOUT the entry-key tie-breaking that
-    // applies in `test_nested_calls_test_via_ct_print_full`.
+    // step 2, three at step 3, wrapper at step 4 when control returns
+    // to `#main`, and `#main` at the end-of-trace drain).  Because every
+    // exit_step is unique here, the per-step emission yields strict
+    // LIFO order (innermost first) WITHOUT the entry-key tie-breaking
+    // that applies in `test_nested_calls_test_via_ct_print_full`.
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
@@ -2275,6 +2329,7 @@ fn test_mast_inlining_test_via_ct_print_full() {
             "#exec::two".to_string(),
             "#exec::three".to_string(),
             "#exec::wrapper".to_string(),
+            "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
@@ -2353,14 +2408,14 @@ fn test_loop_iteration_test_via_ct_print_full() {
         sorted_functions,
         vec![
             "#exec::#main",
-            "#exec::repeat_three",
-            "#exec::while_three",
+            "#exec::repeat_four",
+            "#exec::while_four",
             "<toplevel>"
         ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(21), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(25), "steps; counts={counts}");
     // Includes the `<toplevel>` root frame `start` opens — see the note above.
     assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
@@ -2370,9 +2425,9 @@ fn test_loop_iteration_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 21 step + 4 call_entry + 4 call_exit = 29.
+    // 25 step + 4 call_entry + 4 call_exit = 33.
     // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 29, "events.len()");
+    assert_eq!(events.len(), 33, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
@@ -2381,33 +2436,33 @@ fn test_loop_iteration_test_via_ct_print_full() {
             // the program runs — see the note above.
             "<toplevel>".to_string(),
             "#exec::#main".to_string(),
-            "#exec::repeat_three".to_string(),
-            "#exec::while_three".to_string(),
+            "#exec::repeat_four".to_string(),
+            "#exec::while_four".to_string(),
         ],
     );
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
-            "#exec::repeat_three".to_string(),
-            "#exec::while_three".to_string(),
+            "#exec::repeat_four".to_string(),
+            "#exec::while_four".to_string(),
             "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
     );
 
-    // ----- repeat.3 per-iteration steps -------------------------------
+    // ----- repeat.4 per-iteration steps -------------------------------
     let repeat_body_steps = events
         .iter()
         .filter(|e| e["kind"] == "step" && e["line"].as_i64() == Some(25))
         .count();
     assert_eq!(
-        repeat_body_steps, 3,
-        "repeat.3 single-line body must emit one step per iteration"
+        repeat_body_steps, 4,
+        "repeat.4 single-line body must emit one step per iteration"
     );
 
     // ----- while.true per-iteration steps -----------------------------
-    // Body lives at lines 35, 36, 37 -- 3 iterations * 3 lines = 9.
+    // Body lives at lines 35, 36, 37 -- 4 iterations * 3 lines = 12.
     let while_body_steps = events
         .iter()
         .filter(|e| {
@@ -2415,28 +2470,28 @@ fn test_loop_iteration_test_via_ct_print_full() {
         })
         .count();
     assert_eq!(
-        while_body_steps, 9,
-        "while.true 3-line body * 3 iterations = 9 step events",
+        while_body_steps, 12,
+        "while.true 3-line body * 4 iterations = 12 step events",
     );
 
     // ----- Final accumulator check ------------------------------------
-    // repeat_three accumulates 3 (from 0 + 1 + 1 + 1) into
+    // repeat_four accumulates 4 (from 0 + 1 + 1 + 1 + 1) into
     // local[0].  The step at line 27 (the `loc_load.0` exit of
-    // repeat_three) carries the value as `local[0]`.
+    // repeat_four) carries the value as `local[0]`.
     let local0_at_27 = first_var_in_step(&doc, "local[0]", |e| e["line"].as_i64() == Some(27));
     assert_eq!(
         local0_at_27,
-        Some(3),
-        "repeat_three.3 produces local[0]=3 on exit",
+        Some(4),
+        "repeat_four.4 produces local[0]=4 on exit",
     );
 
-    // while_three accumulates 3 into local[1] after counting 3
-    // iterations.  Line 39 = `loc_load.1` exit-of-while_three.
+    // while_four accumulates 4 into local[1] after counting 4
+    // iterations.  Line 39 = `loc_load.1` exit-of-while_four.
     let local1_at_39 = first_var_in_step(&doc, "local[1]", |e| e["line"].as_i64() == Some(39));
     assert_eq!(
         local1_at_39,
-        Some(3),
-        "while_three iterates 3 times -> local[1]=3 on exit",
+        Some(4),
+        "while_four iterates 4 times -> local[1]=4 on exit",
     );
 }
 
@@ -2581,7 +2636,7 @@ fn test_proc_call_syscall_test_via_ct_print_full() {
 // ---------------------------------------------------------------------------
 
 /// Records `memory_word_ops_test.masm` and pins:
-///   * Function table: word_writer + word_reader + #main.
+///   * Function table: word_writer + word_reader + low_reader + #main.
 ///   * The `mem_loadw` step at line 39 emits a typed
 ///     `ValueRecord::Sequence` named `word` whose decoded
 ///     elements are `[4, 3, 2, 1]` (the reverse of the original
@@ -2612,6 +2667,7 @@ fn test_memory_word_ops_test_via_ct_print_full() {
         sorted_functions,
         vec![
             "#exec::#main",
+            "#exec::low_reader",
             "#exec::word_reader",
             "#exec::word_writer",
             "<toplevel>"
@@ -2620,7 +2676,7 @@ fn test_memory_word_ops_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2636,7 +2692,17 @@ fn test_memory_word_ops_test_via_ct_print_full() {
             "#exec::#main".to_string(),
             "#exec::word_writer".to_string(),
             "#exec::word_reader".to_string(),
+            "#exec::low_reader".to_string(),
         ],
+    );
+
+    // ----- The single felt at line 46 (mem_load) -----------------------
+    // `mem_load` at address 200 reads the Word's element 0, the felt
+    // pushed first, as a scalar felt: [1] on top of the loaded Word.
+    assert_eq!(
+        unique_step_top4(&doc, "#exec::low_reader", 46),
+        [1, 4, 3, 2],
+        "mem_load reads the low felt of the stored Word"
     );
 
     // ----- The `word` Sequence value at line 39 (mem_loadw) ----------
@@ -2744,16 +2810,15 @@ fn test_local_word_ops_test_via_ct_print_full() {
         ],
     );
 
-    // ----- Find the `word` Sequence value -----------------------------
-    // For loc_loadw (multi-cycle), the recorder's pending_word
-    // drain emits at the NEXT cycle_idx==1 boundary -- which
-    // lands on the `drop` op back in #main (line 27 in the
-    // fixture).  Find ANY step that carries a `word` variable so
-    // the test stays robust to small fixture line shifts.
+    // ----- Find the `word` Sequence values ----------------------------
+    // Each Word access records its Word in the step of the line that
+    // performed it: the `loc_storew.0` on line 15 and the `loc_loadw.0`
+    // on line 18 inside `word_local`, not whatever line runs after the
+    // (multi-cycle) instruction finishes.
     let events = doc["events"].as_array().expect("events array");
-    let word_step = events
+    let word_steps: Vec<&serde_json::Value> = events
         .iter()
-        .find(|e| {
+        .filter(|e| {
             e["kind"] == "step"
                 && e["vars"]
                     .as_array()
@@ -2761,7 +2826,35 @@ fn test_local_word_ops_test_via_ct_print_full() {
                     .flatten()
                     .any(|v| v["varname"] == "word")
         })
-        .expect("expected exactly one step carrying a `word` variable");
+        .collect();
+    assert_eq!(
+        word_steps
+            .iter()
+            .map(|e| (e["function"].as_str(), e["line"].as_i64()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("#exec::word_local"), Some(15)),
+            (Some("#exec::word_local"), Some(18)),
+        ],
+        "the words must be recorded at the loc_storew.0 and loc_loadw.0 lines",
+    );
+    let store_word: Vec<i64> = word_steps[0]["vars"]
+        .as_array()
+        .expect("vars array")
+        .iter()
+        .find(|v| v["varname"] == "word")
+        .expect("stored word var")["value"]["elements"]
+        .as_array()
+        .expect("Sequence.elements array")
+        .iter()
+        .map(|e| e["i"].as_i64().expect("Int.i"))
+        .collect();
+    assert_eq!(
+        store_word,
+        vec![40, 30, 20, 10],
+        "loc_storew.0 records the Word it writes, top of stack first",
+    );
+    let word_step = word_steps[1];
     let word_var = word_step["vars"]
         .as_array()
         .expect("vars array")
@@ -2794,11 +2887,11 @@ fn test_local_word_ops_test_via_ct_print_full() {
         "loc_loadw.0 round-trip preserves the stored word [40, 30, 20, 10]",
     );
 
-    // ----- Exactly one `word` value across the trace ------------------
-    // The fixture issues a single loc_storew/loc_loadw pair so
-    // the typed Word should appear exactly once.  Any duplicate
-    // surfacing is a recorder regression (the `pending_word`
-    // drain must not double-emit).
+    // ----- Exactly two `word` values across the trace -----------------
+    // The fixture issues a single loc_storew/loc_loadw pair, so the
+    // typed Word appears once per access.  Any duplicate surfacing is a
+    // recorder regression (the `pending_word` drain must not
+    // double-emit).
     let word_count = events
         .iter()
         .filter(|e| e["kind"] == "step")
@@ -2806,8 +2899,8 @@ fn test_local_word_ops_test_via_ct_print_full() {
         .filter(|v| v["varname"] == "word")
         .count();
     assert_eq!(
-        word_count, 1,
-        "exactly one `word` Sequence must be emitted across the whole trace",
+        word_count, 2,
+        "exactly two `word` Sequences must be emitted across the whole trace",
     );
 }
 
@@ -2834,9 +2927,10 @@ fn test_assertion_error_codes_test_via_ct_print_full() {
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
 
-    // The function table contains only `boom` because the
-    // failing assertz aborts before control returns to #main
-    // (same convention as `assertion_fail_test.masm`).
+    // The failing assertz aborts inside `boom` before control returns
+    // to `#main`; the recorder's `chain_from_main` pre-pass still enters
+    // `boom`'s inlined caller `#main` (same shape as
+    // `assertion_fail_test.masm`).
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
@@ -2848,13 +2942,21 @@ fn test_assertion_error_codes_test_via_ct_print_full() {
         // This table is compared in writer-assignment order, so the
         // `<toplevel>` root frame `start` opens comes first — see the
         // note above.
-        vec!["<toplevel>", "#exec::boom"],
-        "failing assertz aborts before #main is observed",
+        vec!["<toplevel>", "#exec::boom", "#exec::#main"],
+        "failing assertz still registers `boom` and its caller `#main`",
     );
 
     let counts = &doc["counts"];
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(1), "calls; counts={counts}");
+    // `#main`, `boom` and the `<toplevel>` root frame `start` opens.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::boom".to_string(),
+        ],
+    );
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(1),
@@ -2903,6 +3005,96 @@ fn step_top4(step: &serde_json::Value) -> Option<[i64; 4]> {
         *slot = v["value"]["i"].as_i64()?;
     }
     Some(out)
+}
+
+/// The top-4 operand-stack view of a word `[e0, e1, e2, e3]`: Miden
+/// keeps `e3` on top, so the stack reads the word reversed.
+fn word_as_stack_top4(word: &[miden_crypto::Felt]) -> [i64; 4] {
+    assert_eq!(word.len(), 4, "a word is four felts");
+    [
+        word[3].as_int() as i64,
+        word[2].as_int() as i64,
+        word[1].as_int() as i64,
+        word[0].as_int() as i64,
+    ]
+}
+
+/// Every `word` (Word Sequence) value of the trace, in step order, with
+/// the function of the step that carries it.
+fn word_values(doc: &serde_json::Value) -> Vec<(String, Vec<i64>)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| {
+            let f = e["function"].as_str().unwrap_or("?").to_string();
+            e["vars"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["varname"] == "word")
+                .map(move |v| {
+                    let elements = v["value"]["elements"]
+                        .as_array()
+                        .expect("word elements")
+                        .iter()
+                        .map(|x| x["i"].as_i64().expect("Int element"))
+                        .collect();
+                    (f.clone(), elements)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A copy of the trace with its `word` values removed, so the remaining
+/// values can be checked to be plain felt Ints.
+fn without_word_values(doc: &serde_json::Value) -> serde_json::Value {
+    let mut copy = doc.clone();
+    for ev in copy["events"]
+        .as_array_mut()
+        .expect("events array")
+        .iter_mut()
+    {
+        if let Some(vars) = ev["vars"].as_array_mut() {
+            vars.retain(|v| v["varname"] != "word");
+        }
+    }
+    copy
+}
+
+/// Reference post-op stack tops for `hash_primitives_test.masm`,
+/// computed with miden-crypto's RPO (not with the recorder):
+/// `hash` of the zero word, `hperm` of the all-zero 12-felt state
+/// (stack top = state[11..8]), and `hmerge` of two zero words.
+fn rpo_references_for_hash_fixture() -> ([i64; 4], [i64; 4], [i64; 4]) {
+    use miden_crypto::hash::rpo::{Rpo256, RpoDigest};
+    use miden_crypto::{Felt, ZERO};
+
+    let hash = Rpo256::hash_elements(&[ZERO; 4]);
+    let mut state = [ZERO; 12];
+    Rpo256::apply_permutation(&mut state);
+    let merge = Rpo256::merge(&[RpoDigest::default(), RpoDigest::default()]);
+    let perm_top: Vec<Felt> = state[8..12].to_vec();
+    (
+        word_as_stack_top4(hash.as_elements()),
+        word_as_stack_top4(&perm_top),
+        word_as_stack_top4(merge.as_elements()),
+    )
+}
+
+/// The digest of the fixture's `hperm` (a permutation of the all-zero
+/// state): RPO's digest is the state's `DIGEST_RANGE` word, which sits
+/// right under the top word of the stack after `hperm` -- the word
+/// stdlib's `squeeze_digest` (`dropw swapw dropw`) keeps.
+fn rpo_hperm_digest_reference() -> [i64; 4] {
+    use miden_crypto::ZERO;
+    use miden_crypto::hash::rpo::Rpo256;
+
+    let mut state = [ZERO; 12];
+    Rpo256::apply_permutation(&mut state);
+    word_as_stack_top4(&state[Rpo256::DIGEST_RANGE])
 }
 
 /// Locate the unique step at (`function_qualified`, `line`) and return
@@ -3599,11 +3791,21 @@ fn test_stdlib_imports_test_via_ct_print_full() {
 
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
-    // The stdlib u64 ops still surface every felt as Int (no
-    // typed-u64 ValueRecord variant has landed); pinning Int
-    // explicitly makes a future tagged-u64 surface a hard test
-    // failure rather than a silent decode shape change.
-    assert_all_values_are_int(&doc);
+    // `std::sys::truncate_stack` saves the top word with
+    // `loc_storew.0` and restores it with `loc_loadw.0`: that store and
+    // that load are the trace's only Word values, both the u64 result
+    // word [2, 0, 3, 8].
+    let words = word_values(&doc);
+    assert_eq!(
+        words,
+        vec![("std::sys::truncate_stack".to_string(), vec![2, 0, 3, 8]); 2],
+        "the Word values are truncate_stack's saved and restored top word",
+    );
+    // Every other value is a felt Int (no typed-u64 ValueRecord
+    // variant has landed); pinning Int explicitly makes a future
+    // tagged-u64 surface a hard test failure rather than a silent
+    // decode shape change.
+    assert_all_values_are_int(&without_word_values(&doc));
 
     // ----- Function table: full module-qualified stdlib entries -------
     // The strict spec for this test: stdlib procedures appear
@@ -4370,16 +4572,20 @@ fn test_local_frame_decl_test_via_ct_print_full() {
 ///     rounds -- as a single Call/Return pair.  No per-round
 ///     call_entry / call_exit events leak through.
 ///   * `hperm` of the all-zero 12-felt state produces the
-///     canonical Poseidon2 permutation output; the top word of the
+///     canonical RPO permutation output; the top word of the
 ///     post-permutation rate (visible at line 44 in #main, the
 ///     post-hperm_op step) is pinned to the four felt elements
 ///     Miden's RPO implementation produces for the all-zero input.
 ///   * Each hash-op procedure surfaces as exactly ONE call_entry
 ///     / call_exit pair (the per-op aggregation).
 ///
-/// The reference values are captured directly from the recorder's
-/// observed Miden RPO output so a future RPO reference change
-/// (e.g. round-constant table update, capacity-init change) breaks
+///   * Each op's digest is recorded as a `word` Sequence: the top
+///     word for `hash` / `hmerge`, the `DIGEST_RANGE` word under it
+///     for `hperm`.
+///
+/// The reference values are computed with miden-crypto's `Rpo256`
+/// (see `rpo_references_for_hash_fixture`), so a recorder that
+/// samples the stack at the wrong cycle, or an RPO change, breaks
 /// this test loudly.
 #[test]
 fn test_hash_primitives_test_via_ct_print_full() {
@@ -4392,7 +4598,23 @@ fn test_hash_primitives_test_via_ct_print_full() {
 
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
-    assert_all_values_are_int(&doc);
+    // Each op's digest is recorded as a Word in its procedure's step:
+    // `hash` and `hmerge` leave it on top, `hperm` leaves the 12-felt
+    // state whose digest (RPO's `DIGEST_RANGE`) is the second word.
+    // Every other value is a felt Int.
+    let (hash_ref, _, hmerge_ref) = rpo_references_for_hash_fixture();
+    assert_eq!(
+        word_values(&doc),
+        vec![
+            ("#exec::hash_op".to_string(), hash_ref.to_vec()),
+            (
+                "#exec::hperm_op".to_string(),
+                rpo_hperm_digest_reference().to_vec()
+            ),
+            ("#exec::hmerge_op".to_string(), hmerge_ref.to_vec()),
+        ],
+    );
+    assert_all_values_are_int(&without_word_values(&doc));
 
     let functions: Vec<&str> = doc["functions"]
         .as_array()
@@ -4517,6 +4739,29 @@ fn test_hash_primitives_test_via_ct_print_full() {
         "post-hash_op stack at final cycle of `hash` carries the 4-felt RPO digest",
     );
 
+    // ----- Independent RPO references (miden-crypto) -----------------
+    // The pins above were taken from the recorder's own output.  Check
+    // every hash op's post-op stack against values computed by
+    // miden-crypto's RPO implementation instead, so a recorder that
+    // samples the stack before the op has finished cannot agree with
+    // itself.  A word `[e0, e1, e2, e3]` lies on the operand stack with
+    // `e3` on top, so `stack[0..4]` is the word reversed.
+    let (hash_ref, hperm_ref, hmerge_ref) = rpo_references_for_hash_fixture();
+    assert_eq!(
+        hash_top4, hash_ref,
+        "`hash` of the zero word must equal Rpo256::hash_elements([0; 4])",
+    );
+    assert_eq!(
+        hperm_top4, hperm_ref,
+        "`hperm` of the zero state must equal Rpo256::apply_permutation",
+    );
+    assert_eq!(
+        unique_step_top4(&doc, "#exec::hmerge_op", 49),
+        hmerge_ref,
+        "`hmerge` of two zero words must equal Rpo256::merge -- the \
+         recorder must sample the stack after the op's last cycle",
+    );
+
     // ----- Each hash op surfaces as exactly one Call/Return pair -----
     // The strict aggregation pin: every named hash procedure
     // (`hash_op`, `hperm_op`, `hmerge_op`) opens exactly once and
@@ -4565,6 +4810,10 @@ fn test_hash_primitives_test_via_ct_print_full() {
 ///         operand stack, per the io_operations.md note: "the
 ///         data will be d,c,b,a on your stack")
 ///     - `adv_loadw` -> [100, 90, 80, 70] (same reversal rule)
+///   * The advice-map lookup (`adv.push_mapval` on key [1, 2, 3, 4],
+///     declared with `# advice_map: 1 2 3 4 ; 500 600`) surfaces as
+///     an `advice_lookup` Read event with its key and entry, and the
+///     `adv_push.2` after it reads the entry's values [600, 500].
 ///   * The parser unit-test below verifies the parser
 ///     independently of the recorder runtime path.
 #[test]
@@ -4594,30 +4843,32 @@ fn test_advice_tape_test_via_ct_print_full() {
         vec![
             "#exec::#main",
             "#exec::loadw_op",
+            "#exec::map_lookup",
             "#exec::tape_reader",
             "<toplevel>"
         ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(8), "steps; counts={counts}");
-    // 3 calls: synthesised #main + tape_reader + loadw_op.
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    // 4 io_events: 3 adv_push reads inside tape_reader + 1
-    // adv_loadw inside loadw_op.  A regression that drops the
-    // event emission would push this to 0; an over-emission (e.g.
-    // firing on every cycle) would push it well above 4.
+    assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
+    // 4 calls: #main + tape_reader + loadw_op + map_lookup.
+    // Plus the `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    // 6 io_events: 3 adv_push reads inside tape_reader, 1 adv_loadw
+    // inside loadw_op, and the map lookup plus its adv_push.2 read in
+    // map_lookup.  A regression that drops the event emission would
+    // push this to 0; an over-emission (e.g. firing on every cycle)
+    // would push it well above 6.
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(4),
+        Some(6),
         "io_events; counts={counts}",
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 8 step + 4 call_entry + 4 call_exit + 4 io = 20.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 20, "events.len()");
+    // 13 step + 5 call_entry + 5 call_exit + 6 io = 29.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 29, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
@@ -4628,21 +4879,19 @@ fn test_advice_tape_test_via_ct_print_full() {
             "#exec::#main".to_string(),
             "#exec::tape_reader".to_string(),
             "#exec::loadw_op".to_string(),
+            "#exec::map_lookup".to_string(),
         ],
     );
 
     // ----- Per-event io_kind / payload pinning -----------------------
     // Walk the io_event sequence and pin EVERY event's io_kind and
-    // exact text payload.  The strict spec requires "advice-tape
-    // reads surface as a distinct AdviceRead or AdviceLookup event
-    // class with the read offset and value captured" -- pinning
-    // both the discriminator (`advice_read kind=adv_push|adv_loadw`)
-    // and the values list satisfies that contract without needing
-    // a dedicated `EventLogKind::AdviceRead` upstream variant.
+    // exact text payload: the `advice_read` discriminator, the
+    // advice-stack offset the read starts at (felts popped by the
+    // earlier reads), the reading instruction, and the values read.
     let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
-    assert_eq!(io_events.len(), 4, "exactly 4 advice-tape io_events");
+    assert_eq!(io_events.len(), 6, "exactly 6 advice io_events");
 
-    // All four events are `EventLogKind::Read`.  Pinning catches a
+    // All six events are `EventLogKind::Read`.  Pinning catches a
     // future routing change to e.g. `Write`.
     for ev in &io_events {
         assert_eq!(
@@ -4655,13 +4904,13 @@ fn test_advice_tape_test_via_ct_print_full() {
     // First adv_push.1 lifts the first declared value (10).
     assert_eq!(
         io_events[0]["text"].as_str(),
-        Some("advice_read kind=adv_push count=1 values=[10]"),
+        Some("advice_read offset=0 kind=adv_push count=1 values=[10]"),
         "first adv_push.1 must lift the first declared advice value (10)",
     );
     // Second adv_push.1 lifts the next declared value (20).
     assert_eq!(
         io_events[1]["text"].as_str(),
-        Some("advice_read kind=adv_push count=1 values=[20]"),
+        Some("advice_read offset=1 kind=adv_push count=1 values=[20]"),
         "second adv_push.1 must lift the second declared advice value (20)",
     );
     // adv_push.4 pops 4 values from the advice stack and lands
@@ -4669,15 +4918,51 @@ fn test_advice_tape_test_via_ct_print_full() {
     // Declared values 30, 40, 50, 60 land as [60, 50, 40, 30].
     assert_eq!(
         io_events[2]["text"].as_str(),
-        Some("advice_read kind=adv_push count=4 values=[60, 50, 40, 30]"),
+        Some("advice_read offset=2 kind=adv_push count=4 values=[60, 50, 40, 30]"),
         "adv_push.4 must lift the next four declared values reversed",
     );
     // adv_loadw pops the next 4 (70, 80, 90, 100) and overwrites
     // the top word with the reversed sequence.
     assert_eq!(
         io_events[3]["text"].as_str(),
-        Some("advice_read kind=adv_loadw count=4 values=[100, 90, 80, 70]"),
+        Some("advice_read offset=6 kind=adv_loadw count=4 values=[100, 90, 80, 70]"),
         "adv_loadw must lift the next four declared values reversed",
+    );
+    // The map lookup records its key (top first) and the entry found,
+    // in map order; it pops nothing from the advice stack.
+    assert_eq!(
+        io_events[4]["text"].as_str(),
+        Some("advice_lookup key=[4, 3, 2, 1] count=2 values=[500, 600]"),
+        "adv.push_mapval must record its key and the map entry",
+    );
+    assert_eq!(io_events[4]["metadata"].as_str(), Some("advice_lookup"));
+    // adv_push.2 then reads the two felts the lookup pushed; the earlier
+    // reads popped 10 felts.
+    assert_eq!(
+        io_events[5]["text"].as_str(),
+        Some("advice_read offset=10 kind=adv_push count=2 values=[600, 500]"),
+        "adv_push.2 must read the looked-up entry",
+    );
+
+    // ----- Each read belongs to the line that performed it -----------
+    // adv_push.1 (line 39), adv_push.1 (40), adv_push.4 (41), adv_loadw
+    // (46), adv.push_mapval (59) and adv_push.2 (61): a multi-cycle read
+    // must not be attributed to the step of whatever line runs after it.
+    let read_lines: Vec<i64> = io_events
+        .iter()
+        .map(|ev| {
+            let id = ev["step_id"].as_i64().expect("io step_id");
+            events
+                .iter()
+                .find(|e| e["kind"] == "step" && e["step_index"].as_i64() == Some(id))
+                .and_then(|e| e["line"].as_i64())
+                .expect("io event's step")
+        })
+        .collect();
+    assert_eq!(
+        read_lines,
+        vec![39, 40, 41, 46, 59, 61],
+        "line of each advice read"
     );
 
     // ----- Parser unit-test: declared values round-trip --------------
@@ -4863,22 +5148,65 @@ fn test_falcon_signature_test_via_ct_print_full() {
 
     // ----- No execution error event surfaced (verify succeeded) ------
     // A failed `rpo_falcon512::verify` would route through
-    // `EventLogKind::Error` (the recorder's vm-error path).
+    // `EventLogKind::Error` (the recorder's vm-error path), which
+    // ct-print labels with the canonical variant name `Error` -- the
+    // same label the assertion-failure tests pin.
     let error_events: Vec<&serde_json::Value> = doc["events"]
         .as_array()
         .expect("events array")
         .iter()
-        .filter(|e| {
-            e["kind"] == "io"
-                && e["io_kind"]
-                    .as_str()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("ioerror"))
-        })
+        .filter(|e| e["kind"] == "io" && e["io_kind"].as_str() == Some("Error"))
         .collect();
     assert_eq!(
         error_events.len(),
         0,
         "no io error events expected when verify succeeds; got {error_events:?}",
+    );
+
+    // ----- Advice events: the signature lookup and its reads ----------
+    // `verify` looks the signature up under SIG_KEY (the stack holds the
+    // key's last felt on top) and then reads it off the advice stack.
+    let lookups = io_texts(&doc, "advice_lookup");
+    assert_eq!(lookups.len(), 1, "one signature lookup: {lookups:?}");
+    let key_text: Vec<String> = key_felts
+        .iter()
+        .rev()
+        .map(|f| (f.as_int() as i64).to_string())
+        .collect();
+    assert!(
+        lookups[0].starts_with(&format!(
+            "advice_lookup key=[{}] count={} values=[",
+            key_text.join(", "),
+            signature.len()
+        )),
+        "signature lookup: {}",
+        &lookups[0][..lookups[0].len().min(200)]
+    );
+    // Every read starts where the previous ones stopped.  Together they
+    // consume the signature the lookup pushed (tau 2, h 512, s2 512,
+    // pi 1024 and nonce 8 felts) plus, for each of the 512 coefficients
+    // `mod_12289` reduces, the quotient and remainder
+    // `adv.push_falcon_div` pushed (3 felts).
+    let mut consumed = 0usize;
+    for read in io_texts(&doc, "advice_read") {
+        let field = |name: &str| -> usize {
+            read.split(' ')
+                .find_map(|w| w.strip_prefix(name))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("{name} in {read}"))
+        };
+        assert_eq!(field("offset="), consumed, "{read}");
+        consumed += field("count=");
+    }
+    assert_eq!(
+        signature.len(),
+        2 + 512 + 512 + 1024 + 8,
+        "signature layout"
+    );
+    assert_eq!(
+        consumed,
+        signature.len() + 512 * 3,
+        "felts read off the advice stack"
     );
 
     // ----- Function table contains the expected stdlib procs ---------
@@ -4899,6 +5227,10 @@ fn test_falcon_signature_test_via_ct_print_full() {
     assert_eq!(
         sorted_functions,
         vec![
+            // The program entry: the first asmop runs inside the inlined
+            // `move_sig_from_map_to_adv_stack`, so the recorder's
+            // `chain_from_main` pre-pass enters `#main` as its caller.
+            "#exec::#main",
             "<toplevel>", // root frame opened by `start`
             "std::crypto::dsa::rpo_falcon512::compute_s1_norm_sq",
             "std::crypto::dsa::rpo_falcon512::compute_s2_norm_sq",
@@ -4932,26 +5264,18 @@ fn test_falcon_signature_test_via_ct_print_full() {
                 && e["function"].as_str() == Some("std::crypto::dsa::rpo_falcon512::verify")
         })
         .collect();
-    // The recorder emits two call_entry events for the verify
-    // procedure: one when execution first enters the verify
-    // body's prologue (the asmop boundary at the leading
-    // `locaddr.0`) and one when execution returns to verify
-    // from a deeper-call helper that the recorder's static
-    // call-graph could not chain back to verify (the
-    // `rpo_falcon512` module's helpers are inlined by the
-    // assembler, so the runtime context transitions look like
-    // sibling-after-return rather than nested-call patterns).
-    // Pin the exact count so a future call-detection refactor
-    // that collapses these to one (or splits to three) breaks
-    // this test loudly.
+    // The fixture executes `exec.rpo_falcon512::verify` once, so the
+    // procedure is entered exactly once, as a callee of `#main` (depth 2)
+    // and a sibling of `move_sig_from_map_to_adv_stack`.  When control
+    // returns to `verify` from its helpers the recorder unwinds to the
+    // `verify` frame already on its caller stack instead of re-entering
+    // it (it used to emit a second call_entry there).
     assert_eq!(
         verify_entries.len(),
-        2,
-        "exactly two call_entry events target the rpo_falcon512::verify procedure \
-         (the recorder's call-detection re-enters verify after each helper sibling \
-         transition; this is a quirk of the assembler-inlined stdlib helpers and \
-         is documented inline)",
+        1,
+        "exactly one call_entry targets the rpo_falcon512::verify procedure",
     );
+    assert_eq!(verify_entries[0]["depth"].as_i64(), Some(2));
     let verify_exits: Vec<&serde_json::Value> = doc["events"]
         .as_array()
         .expect("events array")
@@ -4963,8 +5287,8 @@ fn test_falcon_signature_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         verify_exits.len(),
-        2,
-        "two call_exit events close each verify call_entry (LIFO-paired)",
+        1,
+        "one call_exit closes the verify call_entry",
     );
 
     // ----- Parser unit tests: operand_stack + advice_map roundtrip ---
@@ -5488,7 +5812,9 @@ fn test_merkle_tree_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(39), "steps; counts={counts}");
+    // Line 103, `dropw drop drop dropw`, is one step: its second `dropw`
+    // is a different instruction from the first, not a loop iteration.
+    assert_eq!(counts["steps"].as_u64(), Some(38), "steps; counts={counts}");
     // Includes the `<toplevel>` root frame `start` opens — see the note above.
     assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
@@ -5498,9 +5824,9 @@ fn test_merkle_tree_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 39 step + 5 call_entry + 5 call_exit = 49.
+    // 38 step + 5 call_entry + 5 call_exit = 48.
     // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 49, "events.len()");
+    assert_eq!(events.len(), 48, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
@@ -5589,19 +5915,20 @@ fn test_merkle_tree_test_via_ct_print_full() {
 
     // ----- Post-mtree_set R_new word: pins the reference root_b ------
     // The fixture stages R_new through `mem_storew.100 mem_loadw.100`
-    // so the recorder's `pending_word` drain emits a typed
-    // `word` value carrying all four R_new felts at the
-    // subsequent asmop boundary (line 138 = `dropw`).  The word
+    // so the recorder emits a typed `word` value carrying all four
+    // R_new felts in the step of the loading line (line 135 =
+    // `mem_loadw.100`, whose immediate address makes it a
+    // multi-cycle instruction).  The word
     // elements appear in stack order (top-down): word[0]=R_new[3],
     // word[1]=R_new[2], word[2]=R_new[1], word[3]=R_new[0].
     let post_set_word_step = events
         .iter()
         .find(|e| {
             e["kind"] == "step"
-                && e["line"].as_i64() == Some(138)
+                && e["line"].as_i64() == Some(135)
                 && e["function"].as_str() == Some("#exec::#main")
         })
-        .expect("expected step at line 138 carrying the post-mtree_set word");
+        .expect("expected step at line 135 carrying the post-mtree_set word");
     let word_var = post_set_word_step["vars"]
         .as_array()
         .expect("vars array")
@@ -6092,17 +6419,17 @@ fn test_transaction_note_consume_test_via_ct_print_full() {
 
     let expected_io_payloads: [&str; 9] = [
         // Note 1: tag=0xCAFE, key=0, value=42
-        "advice_read kind=adv_push count=1 values=[51966]",
-        "advice_read kind=adv_push count=1 values=[0]",
-        "advice_read kind=adv_push count=1 values=[42]",
+        "advice_read offset=0 kind=adv_push count=1 values=[51966]",
+        "advice_read offset=1 kind=adv_push count=1 values=[0]",
+        "advice_read offset=2 kind=adv_push count=1 values=[42]",
         // Note 2: tag=0xCAFE, key=1, value=99
-        "advice_read kind=adv_push count=1 values=[51966]",
-        "advice_read kind=adv_push count=1 values=[1]",
-        "advice_read kind=adv_push count=1 values=[99]",
+        "advice_read offset=3 kind=adv_push count=1 values=[51966]",
+        "advice_read offset=4 kind=adv_push count=1 values=[1]",
+        "advice_read offset=5 kind=adv_push count=1 values=[99]",
         // Note 3: tag=0xCAFE, key=2, value=7
-        "advice_read kind=adv_push count=1 values=[51966]",
-        "advice_read kind=adv_push count=1 values=[2]",
-        "advice_read kind=adv_push count=1 values=[7]",
+        "advice_read offset=6 kind=adv_push count=1 values=[51966]",
+        "advice_read offset=7 kind=adv_push count=1 values=[2]",
+        "advice_read offset=8 kind=adv_push count=1 values=[7]",
     ];
     for (i, expected) in expected_io_payloads.iter().enumerate() {
         assert_eq!(
@@ -6423,5 +6750,1557 @@ end
         call_entry_args_s0_s3(double_entry),
         [107, 42, 0, 0],
         "double_top call_entry must receive [107, 42, 0, 0] from store_and_add",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// u64_stdlib_test.masm -- std::math::u64 on two-felt-wide u64 values
+// ---------------------------------------------------------------------------
+
+/// The `(function, depth)` of every call_entry, in trace order.
+fn call_entries_with_depth(doc: &serde_json::Value) -> Vec<(String, i64)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                e["depth"].as_i64().expect("depth"),
+            )
+        })
+        .collect()
+}
+
+/// Records `u64_stdlib_test.masm`: six fixture procedures, each calling
+/// one `std::math::u64` procedure on operands that cross the 32-bit limb
+/// boundary, then sampling the result on its own trailing line.  Pins
+/// the function table, the call tree, every result limb pair and the
+/// advice reads `u64::div` performs.
+///
+/// RECORDER BUG (stdlib inversion): `wrapping_add` is
+/// `exec.overflowing_add drop`; the assembler inlines the callee, so
+/// `overflowing_add`'s instructions run before any of `wrapping_add`'s
+/// and the recorder nests `wrapping_add` (depth 4) under
+/// `overflowing_add` (depth 3).  The recorder has no call graph for
+/// stdlib modules to put them the right way round.  The spec-correct
+/// tree is pinned by the `#[ignore]`d
+/// `test_u64_stdlib_test_stdlib_nesting_follows_source`.
+///
+/// RECORDER BUG (stdlib lines): steps inside stdlib procedures carry the
+/// line number of the stdlib source but the path of the fixture, so they
+/// point at unrelated fixture lines.  The spec-correct attribution is
+/// pinned by the `#[ignore]`d
+/// `test_u64_stdlib_test_stdlib_steps_not_attributed_to_fixture`.
+#[test]
+fn test_u64_stdlib_test_via_ct_print_full() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_u64_stdlib_test_via_ct_print_full",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    // The two-felt u64 values are recorded limb by limb, as felt Ints.
+    assert_all_values_are_int(&doc);
+
+    let mut functions = function_table(&doc);
+    functions.sort_unstable();
+    assert_eq!(
+        functions,
+        vec![
+            "#exec::#main",
+            "#exec::add_carry",
+            "#exec::div_by_two",
+            "#exec::eq_same",
+            "#exec::lt_across_limbs",
+            "#exec::mul_wide",
+            "#exec::sub_borrow",
+            "<toplevel>", // root frame opened by `start`
+            "std::math::u64::div",
+            "std::math::u64::eq",
+            "std::math::u64::gt",
+            "std::math::u64::lt",
+            "std::math::u64::overflowing_add",
+            "std::math::u64::wrapping_add",
+            "std::math::u64::wrapping_mul",
+            "std::math::u64::wrapping_sub",
+        ],
+        "every fixture procedure and every stdlib procedure that runs, \
+         under its module-qualified name"
+    );
+
+    let counts = &doc["counts"];
+    assert_eq!(counts["steps"].as_u64(), Some(29), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(16), "calls; counts={counts}");
+    assert_eq!(
+        counts["io_events"].as_u64(),
+        Some(2),
+        "io_events; counts={counts}"
+    );
+    // 29 step + 16 call_entry + 16 call_exit + 2 io = 63.
+    assert_eq!(doc["events"].as_array().expect("events").len(), 63);
+
+    let entry = |f: &str, d: i64| (f.to_string(), d);
+    assert_eq!(
+        call_entries_with_depth(&doc),
+        vec![
+            entry("<toplevel>", 0),
+            entry("#exec::#main", 1),
+            entry("#exec::add_carry", 2),
+            // RECORDER BUG (stdlib inversion, see above): the caller
+            // `wrapping_add` is nested under its inlined callee.
+            entry("std::math::u64::overflowing_add", 3),
+            entry("std::math::u64::wrapping_add", 4),
+            entry("#exec::sub_borrow", 2),
+            entry("std::math::u64::wrapping_sub", 3),
+            entry("#exec::mul_wide", 2),
+            entry("std::math::u64::wrapping_mul", 3),
+            entry("#exec::div_by_two", 2),
+            entry("std::math::u64::div", 3),
+            // `u64::div` checks the remainder with `exec.gt`.
+            entry("std::math::u64::gt", 4),
+            entry("#exec::lt_across_limbs", 2),
+            entry("std::math::u64::lt", 3),
+            entry("#exec::eq_same", 2),
+            entry("std::math::u64::eq", 3),
+        ],
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        [
+            "std::math::u64::wrapping_add",
+            "std::math::u64::overflowing_add",
+            "#exec::add_carry",
+            "std::math::u64::wrapping_sub",
+            "#exec::sub_borrow",
+            "std::math::u64::wrapping_mul",
+            "#exec::mul_wide",
+            "std::math::u64::gt",
+            "std::math::u64::div",
+            "#exec::div_by_two",
+            "std::math::u64::lt",
+            "#exec::lt_across_limbs",
+            "std::math::u64::eq",
+            "#exec::eq_same",
+            "#exec::#main",
+            "<toplevel>",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+
+    // Each fixture procedure records two steps: its operand line, whose
+    // four pushes are one step even where a push repeats (`push.0 push.1
+    // push.1 push.0`), and its trailing `dup drop` line, sampled after
+    // the stdlib call returned.  The result sits on top, above the
+    // results of the earlier procedures.
+    for (f, operand_line, result_line, operands, result) in [
+        (
+            "#exec::add_carry",
+            24,
+            26,
+            [0, 1, 0, 4294967295],
+            [1, 0, 0, 0],
+        ),
+        (
+            "#exec::sub_borrow",
+            30,
+            32,
+            [0, 1, 1, 0],
+            [0, 4294967295, 1, 0],
+        ),
+        (
+            "#exec::mul_wide",
+            36,
+            38,
+            [0, 4294967295, 0, 4294967295],
+            [4294967294, 1, 0, 4294967295],
+        ),
+        (
+            "#exec::div_by_two",
+            42,
+            44,
+            [0, 2, 1, 0],
+            [0, 2147483648, 4294967294, 1],
+        ),
+        (
+            "#exec::lt_across_limbs",
+            48,
+            50,
+            [0, 4294967295, 1, 0],
+            [0, 0, 2147483648, 4294967294],
+        ),
+        (
+            "#exec::eq_same",
+            54,
+            56,
+            [1, 5, 1, 5],
+            [1, 0, 0, 2147483648],
+        ),
+    ] {
+        let steps = steps_in(&doc, f);
+        assert_eq!(
+            steps
+                .iter()
+                .map(|s| s["line"].as_i64().expect("line"))
+                .collect::<Vec<_>>(),
+            vec![operand_line, result_line],
+            "{f}: one step per source line"
+        );
+        assert_eq!(
+            final_top4(steps[0]),
+            operands,
+            "{f}: operands [b_hi, b_lo, a_hi, a_lo]"
+        );
+        assert_eq!(final_top4(steps[1]), result, "{f}: result on top");
+    }
+
+    // `u64::div` takes the quotient and the remainder from the advice
+    // provider: quotient 2^31 = [hi 0, lo 2147483648], remainder 0.
+    let reads: Vec<(&str, &str)> = doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["text"].as_str().expect("text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        vec![
+            (
+                "Read",
+                "advice_read offset=0 kind=adv_push count=2 values=[0, 2147483648]"
+            ),
+            (
+                "Read",
+                "advice_read offset=2 kind=adv_push count=2 values=[0, 0]"
+            ),
+        ],
+    );
+}
+
+/// Spec-correct twin of the stdlib-inversion RECORDER BUG: a caller is
+/// entered before the procedure it calls, so `wrapping_add` (which calls
+/// `overflowing_add`) sits between `add_carry` and `overflowing_add`.
+#[test]
+#[ignore = "RECORDER BUG: an inlined stdlib callee that runs first is entered before its stdlib caller"]
+fn test_u64_stdlib_test_stdlib_nesting_follows_source() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_u64_stdlib_test_stdlib_nesting_follows_source",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+    let entries = call_entries_with_depth(&doc);
+    assert_eq!(
+        entries[2..5].to_vec(),
+        vec![
+            ("#exec::add_carry".to_string(), 2),
+            ("std::math::u64::wrapping_add".to_string(), 3),
+            ("std::math::u64::overflowing_add".to_string(), 4),
+        ],
+    );
+}
+
+/// Spec-correct twin of the stdlib-lines RECORDER BUG: a step inside a
+/// stdlib procedure does not point into the fixture's source file.
+#[test]
+#[ignore = "RECORDER BUG: stdlib steps carry stdlib line numbers under the fixture's path"]
+fn test_u64_stdlib_test_stdlib_steps_not_attributed_to_fixture() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_u64_stdlib_test_stdlib_steps_not_attributed_to_fixture",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+    let fixture = source_path.to_string_lossy().to_string();
+    let misattributed: Vec<(String, i64)> = doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| {
+            e["kind"] == "step"
+                && e["function"]
+                    .as_str()
+                    .is_some_and(|f| f.starts_with("std::"))
+                && e["path"].as_str() == Some(fixture.as_str())
+        })
+        .map(|e| {
+            (
+                e["function"].as_str().unwrap_or_default().to_string(),
+                e["line"].as_i64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        misattributed.is_empty(),
+        "stdlib steps recorded against the fixture: {misattributed:?}"
+    );
+}
+
+// ===========================================================================
+// Construct-coverage claims: one test per claim
+// ===========================================================================
+//
+// Each test below checks one coverage claim against the decoded
+// `ct-print --full` document of a construct fixture.  The exact shape
+// of every fixture stays pinned by its `test_<fixture>_via_ct_print_full`
+// test above; these tests state the claim itself.  A claim the recorder
+// does not meet yet is `#[ignore]`d with the missing piece named in the
+// attribute -- run it with
+// `cargo test --test test_tracer -- --ignored <name>` to see it fail.
+// The ignored tests never replace a strict pin above.
+
+/// Steps attributed to `function`, in trace order.
+fn steps_in<'a>(doc: &'a serde_json::Value, function: &str) -> Vec<&'a serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"].as_str() == Some(function))
+        .collect()
+}
+
+/// Every value a step records under `varname`, in recording order.  A
+/// step that covers several asmops on one source line records one
+/// sample per asmop, so the last sample is the line's after-state.
+fn var_samples<'a>(step: &'a serde_json::Value, varname: &str) -> Vec<&'a serde_json::Value> {
+    step["vars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["varname"] == varname)
+        .map(|v| &v["value"])
+        .collect()
+}
+
+/// The stack top after the last asmop of `step`.
+fn final_top4(step: &serde_json::Value) -> [i64; 4] {
+    let mut out = [0i64; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let name = format!("stack[{i}]");
+        let last = var_samples(step, &name)
+            .last()
+            .copied()
+            .unwrap_or_else(|| panic!("step has no `{name}` sample: {step}"));
+        *slot = last["i"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("`{name}` is not an Int: {last}"));
+    }
+    out
+}
+
+/// The one step at (`function`, `line`), panicking unless there is
+/// exactly one.
+fn the_step<'a>(doc: &'a serde_json::Value, function: &str, line: i64) -> &'a serde_json::Value {
+    let matches: Vec<_> = steps_in(doc, function)
+        .into_iter()
+        .filter(|e| e["line"].as_i64() == Some(line))
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one step of {function} at line {line}"
+    );
+    matches[0]
+}
+
+fn function_table(doc: &serde_json::Value) -> Vec<String> {
+    doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .map(|f| f.as_str().expect("function name").to_string())
+        .collect()
+}
+
+/// The goldilocks prime `2^64 - 2^32 + 1`.
+const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
+
+/// How the recorder reports a canonical felt `u` in an `Int`: the u64
+/// bit pattern read as i64.
+fn felt_as_recorded(u: u64) -> i64 {
+    u as i64
+}
+
+/// `base^exp mod GOLDILOCKS_P`, by square-and-multiply on u128.
+fn goldilocks_pow(base: u64, mut exp: u64) -> u64 {
+    let p = GOLDILOCKS_P as u128;
+    let mut acc: u128 = 1;
+    let mut b = base as u128 % p;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc * b % p;
+        }
+        b = b * b % p;
+        exp >>= 1;
+    }
+    acc as u64
+}
+
+/// Record `source` written to a temporary `file_name` and return the
+/// `ct-print --full --strip-paths` document; `None` (after a `SKIP:`
+/// line) only when ct-print is missing.
+fn record_source_and_dump(
+    test_name: &str,
+    file_name: &str,
+    source: &str,
+) -> Option<serde_json::Value> {
+    let ct_print = ct_print_or_skip(test_name)?;
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source_path = tmp_dir.path().join(file_name);
+    std::fs::write(&source_path, source).expect("write temporary MASM source");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    codetracer_miden_recorder::recorder::record(&source_path, &out_dir)
+        .expect("recorder::record should succeed");
+    let ct_files: Vec<_> = std::fs::read_dir(&out_dir)
+        .expect("read out_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "ct"))
+        .collect();
+    assert_eq!(
+        ct_files.len(),
+        1,
+        "expected one .ct container in {out_dir:?}"
+    );
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON"))
+}
+
+// ---- stdlib_imports_test.masm --------------------------------------------
+
+/// Imported MASM-stdlib procedures appear in the function table under
+/// their module-qualified names, never bare, and each one that runs is
+/// entered (no call_entry is dropped for an imported procedure).
+#[test]
+fn test_stdlib_imports_test_module_qualified_names() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_stdlib_imports_test_module_qualified_names",
+        "stdlib_imports_test.masm",
+    ) else {
+        return;
+    };
+    let functions = function_table(&doc);
+    let calls = observed_call_sequence(&doc);
+    for qualified in [
+        "std::math::u64::overflowing_add",
+        "std::math::u64::wrapping_add",
+        "std::math::u64::wrapping_mul",
+        "std::sys::truncate_stack",
+    ] {
+        let bare = qualified.rsplit("::").next().unwrap();
+        let named: Vec<&String> = functions
+            .iter()
+            .filter(|f| f.rsplit("::").next() == Some(bare))
+            .collect();
+        assert_eq!(
+            named,
+            vec![qualified],
+            "`{bare}` must appear once, under its module path; functions={functions:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|c| c.as_str() == qualified).count(),
+            1,
+            "`{qualified}` runs once, so it must be entered once; calls={calls:?}"
+        );
+    }
+}
+
+// ---- field_arithmetic_test.masm ------------------------------------------
+
+/// Field arithmetic is recorded reduced modulo the goldilocks prime:
+/// `(p - 1) + 2` is 1, `1 - 2` is `p - 1`, `-7` is `p - 7`, and `inv(7)`
+/// is the multiplicative inverse computed here independently.
+#[test]
+fn test_field_arithmetic_test_goldilocks_reduction() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_field_arithmetic_test_goldilocks_reduction",
+        "field_arithmetic_test.masm",
+    ) else {
+        return;
+    };
+    let p = GOLDILOCKS_P;
+
+    // add_wrap pushes p-1 and 2, then adds: the samples of stack[0]
+    // along the line are the two operands and the reduced sum.
+    let add_wrap = steps_in(&doc, "#exec::add_wrap");
+    assert_eq!(add_wrap.len(), 1, "add_wrap is one line");
+    let samples: Vec<i64> = var_samples(add_wrap[0], "stack[0]")
+        .iter()
+        .map(|v| v["i"].as_i64().expect("Int"))
+        .collect();
+    assert_eq!(
+        samples,
+        vec![felt_as_recorded(p - 1), 2, 1],
+        "(p - 1) + 2 must be recorded as 1, not as the unreduced 2^64"
+    );
+
+    let only_step = |f: &str| {
+        let s = steps_in(&doc, f);
+        assert_eq!(s.len(), 1, "{f} is one line");
+        final_top4(s[0])[0]
+    };
+    assert_eq!(
+        only_step("#exec::sub_wrap"),
+        felt_as_recorded(p - 1),
+        "1 - 2 = p - 1"
+    );
+    assert_eq!(
+        only_step("#exec::neg_one"),
+        felt_as_recorded(p - 7),
+        "-7 = p - 7"
+    );
+
+    let inv7 = goldilocks_pow(7, p - 2);
+    assert_eq!(7u128 * inv7 as u128 % p as u128, 1, "reference inverse");
+    assert_eq!(
+        only_step("#exec::inv_pair"),
+        felt_as_recorded(inv7),
+        "inv(7) must be the goldilocks multiplicative inverse of 7"
+    );
+}
+
+// ---- u32_arithmetic_test.masm --------------------------------------------
+
+/// u32 results carry a 32-bit integer type, and the overflowing add
+/// leaves its overflow flag as a separate Int on the stack.
+#[test]
+#[ignore = "u32 results are recorded with the generic `felt` type; no 32-bit width is recorded"]
+fn test_u32_arithmetic_test_overflow_flag_present() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_u32_arithmetic_test_overflow_flag_present",
+        "u32_arithmetic_test.masm",
+    ) else {
+        return;
+    };
+    // 0xFFFFFFFE + 3 = 0x1_0000_0001: result 1, overflow flag 1, each
+    // its own stack slot.
+    let overflow = steps_in(&doc, "#exec::overflow_ops");
+    assert_eq!(overflow.len(), 1, "overflow_ops is one line");
+    let top = final_top4(overflow[0]);
+    assert_eq!(&top[..2], &[1, 1], "flag and wrapped result, as two Ints");
+
+    for proc_name in [
+        "#exec::wrap_ops",
+        "#exec::overflow_ops",
+        "#exec::bitwise_ops",
+    ] {
+        for step in steps_in(&doc, proc_name) {
+            let typed = step["vars"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["varname"] == "stack[0]")
+                .last()
+                .expect("stack[0] sample");
+            let type_name = typed["type_name"].as_str().unwrap_or("");
+            assert!(
+                type_name != "felt" && type_name.contains("32"),
+                "{proc_name}: a u32 result must carry a 32-bit integer type, got `{type_name}`"
+            );
+        }
+    }
+}
+
+// ---- boolean_predicates_test.masm ----------------------------------------
+
+/// Every predicate result is recorded as a `Bool` with the right truth
+/// value.
+#[test]
+#[ignore = "predicate results are recorded as Int 0/1; the recorder emits no Bool for Miden felts"]
+fn test_boolean_predicates_test_bool_value_record() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_boolean_predicates_test_bool_value_record",
+        "boolean_predicates_test.masm",
+    ) else {
+        return;
+    };
+    let expected = [
+        ("not_op", true),
+        ("and_op", true),
+        ("or_op", true),
+        ("xor_op", false),
+        ("eq_op", true),
+        ("neq_op", true),
+        ("lt_op", true),
+        ("gt_op", true),
+        ("lte_op", true),
+        ("gte_op", true),
+    ];
+    for (proc_name, truth) in expected {
+        let f = format!("#exec::{proc_name}");
+        let steps = steps_in(&doc, &f);
+        assert_eq!(steps.len(), 1, "{f} is one line");
+        let result = *var_samples(steps[0], "stack[0]").last().expect("stack[0]");
+        let recorded_truth = match result["kind"].as_str() {
+            Some("Bool") => result["b"].as_bool(),
+            Some("Int") => result["i"].as_i64().map(|i| i != 0),
+            _ => None,
+        };
+        assert_eq!(
+            recorded_truth,
+            Some(truth),
+            "{f} result truth value: {result}"
+        );
+        assert_eq!(
+            result["kind"].as_str(),
+            Some("Bool"),
+            "{f}: a predicate result must be recorded as Bool, got {result}"
+        );
+    }
+}
+
+// ---- memory_word_ops_test.masm -------------------------------------------
+
+/// Word-wide memory accesses are recorded as one Word value, both for
+/// the read (`mem_loadw`) and for the write (`mem_storew`), while a
+/// single-felt `mem_load` stays a scalar felt.
+#[test]
+fn test_memory_word_ops_test_word_value_record() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_memory_word_ops_test_word_value_record",
+        "memory_word_ops_test.masm",
+    ) else {
+        return;
+    };
+    let word_of = |step: &serde_json::Value| -> Option<Vec<i64>> {
+        let w = *var_samples(step, "word").last()?;
+        assert_eq!(
+            w["kind"].as_str(),
+            Some("Sequence"),
+            "a Word is a Sequence: {w}"
+        );
+        Some(
+            w["elements"]
+                .as_array()
+                .expect("elements")
+                .iter()
+                .map(|e| e["i"].as_i64().expect("Int element"))
+                .collect(),
+        )
+    };
+    // `push.1 push.2 push.3 push.4` then `mem_storew` at address 200
+    // (line 31); `mem_loadw` reads it back at line 39.
+    assert_eq!(
+        word_of(the_step(&doc, "#exec::word_reader", 39)),
+        Some(vec![4, 3, 2, 1]),
+        "mem_loadw must record the loaded Word"
+    );
+    assert_eq!(
+        word_of(the_step(&doc, "#exec::word_writer", 31)),
+        Some(vec![4, 3, 2, 1]),
+        "mem_storew must record the stored Word, not four separate felts"
+    );
+    // `mem_load` at address 200 (line 46) reads the Word's element 0,
+    // the felt pushed first, as a scalar felt: an Int on top, no Word.
+    let low = the_step(&doc, "#exec::low_reader", 46);
+    let top = *var_samples(low, "stack[0]").last().expect("stack[0]");
+    assert_eq!(
+        top["kind"].as_str(),
+        Some("Int"),
+        "low felt is an Int: {top}"
+    );
+    assert_eq!(top["i"].as_i64(), Some(1), "low felt of the stored Word");
+    assert!(
+        var_samples(low, "word").is_empty(),
+        "mem_load records no Word: {low}"
+    );
+}
+
+// ---- local_word_ops_test.masm --------------------------------------------
+
+/// Local accesses name each local slot they touch: `loc_storew.0`
+/// writes `local[0]` through `local[3]`, `loc_store.1` only `local[1]`.
+#[test]
+fn test_local_word_ops_test_slot_indexed_metadata() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_local_word_ops_test_slot_indexed_metadata",
+        "local_word_ops_test.masm",
+    ) else {
+        return;
+    };
+    // `push.10 push.20 push.30 push.40` then `loc_storew.0` (line 15);
+    // lines 15 to 18 run before the single-felt store on line 19.
+    let after_store: Vec<&serde_json::Value> = steps_in(&doc, "#exec::word_local")
+        .into_iter()
+        .filter(|s| s["line"].as_i64().is_some_and(|l| (15..=18).contains(&l)))
+        .collect();
+    assert!(
+        !after_store.is_empty(),
+        "word_local has steps after its store"
+    );
+    let mut written: Vec<i64> = (0..4)
+        .map(|slot| {
+            let name = format!("local[{slot}]");
+            let v = after_store
+                .iter()
+                .flat_map(|s| var_samples(s, &name))
+                .next_back()
+                .unwrap_or_else(|| panic!("`{name}` must be recorded after loc_storew.0"));
+            v["i"].as_i64().expect("Int")
+        })
+        .collect();
+    written.sort_unstable();
+    assert_eq!(
+        written,
+        vec![10, 20, 30, 40],
+        "the four stored felts, one per slot"
+    );
+    // The single-felt `loc_store.1` (line 19) overwrites slot 1 only, and
+    // `loc_load.1` (line 20) reads 77 back.
+    let store1 = the_step(&doc, "#exec::word_local", 19);
+    let slots_after: Vec<i64> = (0..4)
+        .map(|slot| {
+            var_samples(store1, &format!("local[{slot}]"))
+                .last()
+                .and_then(|v| v["i"].as_i64())
+                .unwrap_or_else(|| panic!("local[{slot}] at loc_store.1"))
+        })
+        .collect();
+    assert_eq!(
+        slots_after,
+        vec![10, 77, 30, 40],
+        "loc_store.1 writes slot 1"
+    );
+    assert_eq!(
+        final_top4(the_step(&doc, "#exec::word_local", 20))[0],
+        77,
+        "loc_load.1 reads slot 1"
+    );
+}
+
+// ---- if_else_branch_test.masm --------------------------------------------
+
+/// Both arms of `if.true ... else ... end` are recorded, each on its own
+/// source line, distinct from the branch-decision line.
+#[test]
+fn test_if_else_branch_test_both_arms_recorded() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_if_else_branch_test_both_arms_recorded",
+        "if_else_branch_test.masm",
+    ) else {
+        return;
+    };
+    // Line 35 is `if.true`, 36 the true arm (`push.111`), 38 the else
+    // arm (`push.222`).  `branch` runs with flag 1, then with flag 0.
+    let lines: Vec<i64> = steps_in(&doc, "#exec::branch")
+        .iter()
+        .map(|s| s["line"].as_i64().expect("line"))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![35, 36, 35, 38],
+        "decision, true arm, decision, else arm"
+    );
+    let branch_steps = steps_in(&doc, "#exec::branch");
+    assert_eq!(final_top4(branch_steps[1])[0], 111, "true arm pushes 111");
+    assert_eq!(final_top4(branch_steps[3])[0], 222, "else arm pushes 222");
+}
+
+// ---- loop_iteration_test.masm --------------------------------------------
+
+/// Each loop iteration produces its own step at every body line:
+/// `repeat.4` and a four-iteration `while.true` are not collapsed.
+#[test]
+fn test_loop_iteration_test_per_iteration_steps() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_loop_iteration_test_per_iteration_steps",
+        "loop_iteration_test.masm",
+    ) else {
+        return;
+    };
+    let count_at = |f: &str, line: i64| {
+        steps_in(&doc, f)
+            .iter()
+            .filter(|s| s["line"].as_i64() == Some(line))
+            .count()
+    };
+    // repeat.4 body: line 25.  while.true body: lines 35, 36, 37.
+    assert_eq!(
+        count_at("#exec::repeat_four", 25),
+        4,
+        "repeat.4 body, per iteration"
+    );
+    for line in [35, 36, 37] {
+        assert_eq!(
+            count_at("#exec::while_four", line),
+            4,
+            "while.true body line {line}, per iteration"
+        );
+    }
+    // The while condition counts down 3, 2, 1, 0 (`loc_load.0 push.0 neq`
+    // on line 37): the flag is 1, 1, 1, then 0 to leave the loop.
+    let flags: Vec<i64> = steps_in(&doc, "#exec::while_four")
+        .iter()
+        .filter(|s| s["line"].as_i64() == Some(37))
+        .map(|s| final_top4(s)[0])
+        .collect();
+    assert_eq!(
+        flags,
+        vec![1, 1, 1, 0],
+        "loop condition after each iteration"
+    );
+}
+
+// ---- stack_manipulation_test.masm ----------------------------------------
+
+/// After every line of `shuffle`, the recorded operand stack matches a
+/// reference model of the 16 visible elements -- not just the top four.
+#[test]
+#[ignore = "the recorder samples only the top four stack elements (stack[0..4])"]
+fn test_stack_manipulation_test_post_shuffle_snapshot() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_stack_manipulation_test_post_shuffle_snapshot",
+        "stack_manipulation_test.masm",
+    ) else {
+        return;
+    };
+    // Reference model of the operand stack (top first): `#main` runs
+    // `push.0` on the 16 zero inputs, then `exec.shuffle`.
+    let mut stack: Vec<i64> = vec![0; 17];
+    let apply = |stack: &mut Vec<i64>, line: i64| match line {
+        18 => {
+            for v in 1..=4 {
+                stack.insert(0, v);
+            }
+        }
+        23 => {
+            let v = stack[3];
+            stack.insert(0, v);
+        }
+        24 => {
+            stack.remove(0);
+        }
+        29 | 30 => stack.swap(0, 2),
+        35 => {
+            let v = stack.remove(3);
+            stack.insert(0, v);
+        }
+        36 => {
+            let v = stack.remove(0);
+            stack.insert(3, v);
+        }
+        41 => {
+            for _ in 0..4 {
+                stack.insert(0, 0);
+            }
+        }
+        46 | 50 => {
+            for _ in 0..4 {
+                stack.remove(0);
+            }
+        }
+        other => panic!("unexpected shuffle line {other}"),
+    };
+    let steps = steps_in(&doc, "#exec::shuffle");
+    let lines: Vec<i64> = steps.iter().map(|s| s["line"].as_i64().unwrap()).collect();
+    assert_eq!(lines, vec![18, 23, 24, 29, 30, 35, 36, 41, 46, 50]);
+    for step in steps {
+        let line = step["line"].as_i64().unwrap();
+        apply(&mut stack, line);
+        assert_eq!(
+            final_top4(step).to_vec(),
+            stack[..4].to_vec(),
+            "top four after line {line}"
+        );
+        for (i, want) in stack.iter().enumerate().take(16).skip(4) {
+            let name = format!("stack[{i}]");
+            let got = var_samples(step, &name)
+                .last()
+                .and_then(|v| v["i"].as_i64());
+            assert_eq!(got, Some(*want), "`{name}` after line {line}");
+        }
+    }
+}
+
+// ---- hash_primitives_test.masm -------------------------------------------
+
+/// Each hash op is one Call/Return pair, and its output digest is
+/// recorded as a 4-felt Word equal to the miden-crypto reference.  The
+/// fixture wraps each op in a procedure of its own (input staging, then
+/// the op); the pair is that procedure's, one entry and one exit with no
+/// frame between them, so the op's RPO rounds sit under one call.  (An inline `hash`
+/// opens no frame of its own; whether it should is an open question.)
+#[test]
+fn test_hash_primitives_test_rpo_digest_pinned() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_hash_primitives_test_rpo_digest_pinned",
+        "hash_primitives_test.masm",
+    ) else {
+        return;
+    };
+    let calls = observed_call_sequence(&doc);
+    let exits = observed_exit_sequence(&doc);
+    // (procedure, line, top word after the op, digest).  `hash` and
+    // `hmerge` leave their digest on top; `hperm` leaves the whole
+    // 12-felt state, whose digest is the second word.
+    for (f, line, top, reference) in {
+        let (h, p, m) = rpo_references_for_hash_fixture();
+        [
+            ("#exec::hash_op", 39, h, h),
+            ("#exec::hperm_op", 44, p, rpo_hperm_digest_reference()),
+            ("#exec::hmerge_op", 49, m, m),
+        ]
+    } {
+        assert_eq!(
+            calls.iter().filter(|c| c.as_str() == f).count(),
+            1,
+            "{f}: one call_entry for the whole op (RPO rounds aggregated)"
+        );
+        assert_eq!(
+            exits.iter().filter(|c| c.as_str() == f).count(),
+            1,
+            "{f}: one call_exit closes the op's call"
+        );
+        // No frame opens inside the op's call: its RPO rounds are not
+        // split into calls of their own.
+        let events = doc["events"].as_array().unwrap();
+        let entry = events
+            .iter()
+            .position(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some(f))
+            .unwrap_or_else(|| panic!("{f} call_entry"));
+        let inside: Vec<&serde_json::Value> = events[entry + 1..]
+            .iter()
+            .take_while(|e| e["kind"] != "call_exit")
+            .collect();
+        assert!(
+            inside.iter().all(|e| e["kind"] == "step"),
+            "{f}: only steps inside the op's call: {inside:?}"
+        );
+        let step = the_step(&doc, f, line);
+        assert_eq!(final_top4(step), top, "{f}: top word after the op");
+        let word = var_samples(step, "word")
+            .last()
+            .copied()
+            .unwrap_or_else(|| panic!("{f}: the digest must be recorded as a Word value"));
+        let elements: Vec<i64> = word["elements"]
+            .as_array()
+            .expect("Word elements")
+            .iter()
+            .map(|e| e["i"].as_i64().expect("Int"))
+            .collect();
+        assert_eq!(
+            elements,
+            reference.to_vec(),
+            "{f}: Word value of the digest"
+        );
+    }
+}
+
+// ---- merkle_tree_test.masm -----------------------------------------------
+
+/// Merkle ops are Call/Return pairs that capture root, index and leaf,
+/// and the root after `mtree_set` equals the miden-crypto reference.
+#[test]
+#[ignore = "call_entry args stage only the top four stack felts, so the 4-felt root below depth and index is cut to two felts and the new leaf below the root is not staged"]
+fn test_merkle_tree_test_root_after_set_pinned() {
+    use miden_crypto::merkle::MerkleTree;
+    use miden_crypto::{Felt, ZERO};
+    let Some((doc, _)) = record_and_dump_full(
+        "test_merkle_tree_test_root_after_set_pinned",
+        "merkle_tree_test.masm",
+    ) else {
+        return;
+    };
+    let leaf = |v: u64| [Felt::new(v), ZERO, ZERO, ZERO];
+    let root_of = |leaves: Vec<[Felt; 4]>| -> [i64; 4] {
+        let tree = MerkleTree::new(leaves).expect("4-leaf tree");
+        word_as_stack_top4(tree.root().as_elements())
+    };
+    let root_before = root_of(vec![leaf(1), leaf(2), leaf(3), leaf(4)]);
+    let root_after = root_of(vec![leaf(1), leaf(2), leaf(3), leaf(9)]);
+
+    // The fixture's root literals are the reference root.
+    assert_eq!(
+        root_before,
+        [
+            felt_as_recorded(0x34054b3ff32fd689),
+            felt_as_recorded(0x080a78289af10043),
+            felt_as_recorded(0x9514b040776e6417),
+            felt_as_recorded(0x6696202345be0a88),
+        ],
+        "fixture root literals"
+    );
+
+    // mtree_get leaves the leaf at index 1, [2, 0, 0, 0], on top.
+    assert_eq!(
+        final_top4(the_step(&doc, "#exec::mtree_get_op", 54)),
+        word_as_stack_top4(&leaf(2)),
+        "mtree_get must surface leaf 1"
+    );
+
+    // The root after mtree_set, stored with mem_storew.100 and read back
+    // with mem_loadw.100 in #main.
+    let words: Vec<Vec<i64>> = steps_in(&doc, "#exec::#main")
+        .iter()
+        .flat_map(|s| var_samples(s, "word"))
+        .map(|w| {
+            w["elements"]
+                .as_array()
+                .expect("Word elements")
+                .iter()
+                .map(|e| e["i"].as_i64().expect("Int"))
+                .collect()
+        })
+        .collect();
+    assert_eq!(words, vec![root_after.to_vec(); 2], "root after mtree_set");
+
+    let entry_args = |f: &str| -> Vec<i64> {
+        let entry = doc["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some(f))
+            .unwrap_or_else(|| panic!("{f} call_entry"));
+        entry["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["value"]["i"].as_i64().expect("Int arg"))
+            .collect()
+    };
+    // mtree_verify takes the leaf on top: [3, 0, 0, 0] at index 2.
+    assert_eq!(
+        &entry_args("#exec::mtree_verify_op")[..4],
+        &word_as_stack_top4(&leaf(3)),
+        "mtree_verify_op: the leaf it verifies"
+    );
+    // Each op's call_entry carries depth, index and the whole root;
+    // mtree_set's also carries the new leaf, [9, 0, 0, 0].
+    for (f, index) in [("#exec::mtree_get_op", 1), ("#exec::mtree_set_op", 3)] {
+        let args = entry_args(f);
+        assert_eq!(&args[..2], &[2, index], "{f}: depth and index");
+        for felt in root_before {
+            assert!(
+                args.contains(&felt),
+                "{f}: root felt {felt} missing from args {args:?}"
+            );
+        }
+    }
+    assert!(
+        entry_args("#exec::mtree_set_op").contains(&9),
+        "mtree_set_op: the new leaf must be among its args"
+    );
+}
+
+// ---- advice_tape_test.masm -----------------------------------------------
+
+/// Advice-stack reads are io events of their own class (`Read`, tagged
+/// `advice_read`) that capture the values read and the tape offset they
+/// were read from; an advice-map lookup is recorded as well.
+#[test]
+fn test_advice_tape_test_advice_read_event_class() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_advice_tape_test_advice_read_event_class",
+        "advice_tape_test.masm",
+    ) else {
+        return;
+    };
+    let reads: Vec<&serde_json::Value> = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "io" && e["metadata"] == "advice_read")
+        .collect();
+    let texts: Vec<&str> = reads.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert!(
+        reads.iter().all(|e| e["io_kind"] == "Read"),
+        "every advice read is a Read event: {reads:?}"
+    );
+    // The tape is 10, 20, ..., 120: adv_push.1, adv_push.1, adv_push.4,
+    // adv_loadw read after 0, 1, 2 and 6 consumed felts; the final
+    // adv_push.2 reads the two felts the map lookup pushed on top, after
+    // 10 consumed felts (the offset counts consumption, not pushes).
+    let values = [
+        "[10]",
+        "[20]",
+        "[60, 50, 40, 30]",
+        "[100, 90, 80, 70]",
+        "[600, 500]",
+    ];
+    assert_eq!(texts.len(), values.len(), "{texts:?}");
+    for ((text, value), offset) in texts.iter().zip(values).zip([0, 1, 2, 6, 10]) {
+        assert!(text.ends_with(&format!("values={value}")), "{text}");
+        assert!(
+            text.contains(&format!("offset={offset} ")),
+            "advice read must record the {offset} felts consumed before it: {text}"
+        );
+    }
+    let lookups: Vec<&serde_json::Value> = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "io" && e["metadata"] == "advice_lookup")
+        .collect();
+    assert_eq!(lookups.len(), 1, "the advice-map lookup must be recorded");
+    assert_eq!(lookups[0]["io_kind"], "Read");
+    // Key [1, 2, 3, 4] (4 on top) maps to [500, 600].
+    assert_eq!(
+        lookups[0]["text"].as_str(),
+        Some("advice_lookup key=[4, 3, 2, 1] count=2 values=[500, 600]"),
+        "the lookup records its key and the value found"
+    );
+}
+
+// ---- assertion_error_codes_test.masm -------------------------------------
+
+/// Each failing assertion form -- `assert`, `assertz`, `assert_eq` --
+/// surfaces as one `Error` io event whose payload carries the
+/// assertion's `err=` annotation.  A program stops at its first failed
+/// assertion, so each form is recorded from its own variant of the
+/// fixture's `boom` procedure.
+#[test]
+fn test_assertion_error_codes_test_codes_preserved() {
+    let base = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test-programs/masm/assertion_error_codes_test.masm"),
+    )
+    .expect("read assertion_error_codes_test.masm");
+    let fixture_assert = "    assertz.err=\"err=42\"";
+    assert!(base.contains(fixture_assert), "fixture's failing assertion");
+    for (form, code) in [
+        ("push.0\n    assert.err=\"err=42\"", "err=42"),
+        ("assertz.err=\"err=7\"", "err=7"),
+        ("push.2\n    assert_eq.err=\"err=99\"", "err=99"),
+    ] {
+        let source = base.replace(fixture_assert, &format!("    {form}"));
+        let Some(doc) = record_source_and_dump(
+            "test_assertion_error_codes_test_codes_preserved",
+            "assertion_error_codes_test.masm",
+            &source,
+        ) else {
+            return;
+        };
+        let errors: Vec<&serde_json::Value> = doc["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "io")
+            .collect();
+        assert_eq!(errors.len(), 1, "{code}: one io event; got {errors:?}");
+        assert_eq!(errors[0]["io_kind"], "Error", "{code}: {:?}", errors[0]);
+        let text = errors[0]["text"].as_str().expect("payload text");
+        assert!(
+            text.ends_with(&format!("error message: {code}")),
+            "{code}: the payload must carry the assertion's annotation; got `{text}`"
+        );
+    }
+}
+
+// ---- mast_inlining_test.masm ---------------------------------------------
+
+/// Every procedure of the `exec` chain is in the function table and is
+/// entered in source nesting order, starting from `#main`.
+#[test]
+fn test_mast_inlining_test_full_chain_recorded() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_mast_inlining_test_full_chain_recorded",
+        "mast_inlining_test.masm",
+    ) else {
+        return;
+    };
+    let chain = [
+        "#exec::#main",
+        "#exec::wrapper",
+        "#exec::three",
+        "#exec::two",
+        "#exec::one",
+        "#exec::leaf",
+    ];
+    let functions = function_table(&doc);
+    for f in chain {
+        assert!(
+            functions.iter().any(|g| g == f),
+            "{f} in functions {functions:?}"
+        );
+    }
+    let entries: Vec<&serde_json::Value> = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" && e["function"] != "<toplevel>")
+        .collect();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["function"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        chain.to_vec(),
+        "call_entry sequence follows the source nesting"
+    );
+    for pair in entries.windows(2) {
+        assert_eq!(
+            pair[1]["parent_call_key"], pair[0]["call_key"],
+            "{} must be entered from {}",
+            pair[1]["function"], pair[0]["function"]
+        );
+    }
+}
+
+// ---- u64_stdlib_test.masm ------------------------------------------------
+
+/// A u64 result is recorded as one value, either a `BigInt` or a struct
+/// of its two felt limbs, not only as two unrelated felts.  The milestone
+/// allows either form; the test accepts both.
+#[test]
+#[ignore = "u64 values are recorded only as their two separate felt limbs"]
+fn test_u64_stdlib_test_two_felt_representation() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_u64_stdlib_test_two_felt_representation",
+        "u64_stdlib_test.masm",
+    ) else {
+        return;
+    };
+    // `add_carry` computes 0xFFFF_FFFF + 1 = 2^32: limbs hi 1, lo 0.
+    let step = the_step(&doc, "#exec::add_carry", 26);
+    let as_u64 = step["vars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| &v["value"])
+        .find(|v| match v["kind"].as_str() {
+            Some("BigInt") => true,
+            Some("Struct") => v["field_values"].as_array().is_some_and(|f| f.len() == 2),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("no u64 value recorded at the add result; step: {step}"));
+    let text = as_u64.to_string();
+    assert!(
+        text.contains("4294967296") || (text.contains("\"i\":1") && text.contains("\"i\":0")),
+        "the u64 value must be 2^32; got {as_u64}"
+    );
+}
+
+/// A multi-operation instruction whose window the processor stretches
+/// with cycles of its own (a `NOOP` after an immediate value that ends an
+/// operation group, padding `NOOP`s at a batch end, a `RESPAN` between
+/// batches) still records its after-state.  Moving the instruction
+/// through every position of the first two 72-operation batches with a
+/// run of `dup`s lands it on each of those boundaries; the word push must
+/// always show all four of its elements (`[e0..e3]` is pushed with e3 on
+/// top), and the four single pushes all of theirs.
+#[test]
+fn test_multi_cycle_push_after_inserted_cycles_samples_after_state() {
+    let mut wrong = Vec::new();
+    for k in 0..=75usize {
+        let dups = if k == 0 {
+            "nop".to_string()
+        } else {
+            vec!["dup"; k].join(" ")
+        };
+        for (push, expected) in [
+            (
+                "push.0x0a000000000000000b000000000000000c000000000000000d00000000000000",
+                [13, 12, 11, 10],
+            ),
+            ("push.100.200.300.400", [400, 300, 200, 100]),
+        ] {
+            let source = format!("begin\n    push.5\n    {dups}\n    {push}\n    dropw\nend\n");
+            let Some(doc) = record_source_and_dump(
+                "test_multi_cycle_push_after_inserted_cycles_samples_after_state",
+                "inserted_cycles.masm",
+                &source,
+            ) else {
+                return;
+            };
+            let got = final_top4(the_step(&doc, "#exec::#main", 4));
+            if got != expected {
+                wrong.push(format!("{k} dups then `{push}`: {got:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of 152 positions sampled the push before it finished:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The `io` texts the recorder emitted under `metadata`, in order.
+fn io_texts(doc: &serde_json::Value, metadata: &str) -> Vec<String> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "io" && e["metadata"] == metadata)
+        .map(|e| {
+            assert_eq!(e["io_kind"], "Read", "{metadata} is a Read event: {e}");
+            e["text"].as_str().expect("io text").to_string()
+        })
+        .collect()
+}
+
+/// `adv_pipe` pops two words from the advice stack, so it is an advice
+/// read of its own, and the `offset` of every later read -- the number
+/// of felts the program consumed from the advice stack before it --
+/// counts its eight felts.
+#[test]
+fn test_advice_pipe_is_recorded_and_counted_in_offsets() {
+    let source = "# advice_stack: 1, 2, 3, 4, 5, 6, 7, 8, 9\n\
+                  begin\n    \
+                  push.0 padw padw\n    \
+                  adv_pipe\n    \
+                  adv_push.1\n    \
+                  dropw dropw dropw drop drop\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_advice_pipe_is_recorded_and_counted_in_offsets",
+        "advice_pipe.masm",
+        source,
+    ) else {
+        return;
+    };
+    let reads = io_texts(&doc, "advice_read");
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(
+        reads[0].starts_with("advice_read offset=0 kind=adv_pipe count=8 values=["),
+        "{}",
+        reads[0]
+    );
+    let mut piped: Vec<i64> = reads[0]
+        .rsplit_once("values=[")
+        .and_then(|(_, v)| v.strip_suffix(']'))
+        .expect("values list")
+        .split(", ")
+        .map(|v| v.parse().expect("felt"))
+        .collect();
+    piped.sort();
+    assert_eq!(piped, (1..=8).collect::<Vec<i64>>(), "{}", reads[0]);
+    assert_eq!(
+        reads[1], "advice_read offset=8 kind=adv_push count=1 values=[9]",
+        "the read after adv_pipe starts after its eight felts"
+    );
+}
+
+/// A key declared twice reaches the advice provider once, with the later
+/// entry; the lookup event reports that entry, the one the program then
+/// reads back.
+#[test]
+fn test_advice_lookup_reports_the_entry_the_provider_holds() {
+    let source = "# advice_map: 1 2 3 4 ; 7 8\n\
+                  # advice_map: 1 2 3 4 ; 500 600\n\
+                  begin\n    \
+                  push.1 push.2 push.3 push.4\n    \
+                  adv.push_mapval\n    \
+                  dropw\n    \
+                  adv_push.2\n    \
+                  drop drop\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_advice_lookup_reports_the_entry_the_provider_holds",
+        "advice_dup_key.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        io_texts(&doc, "advice_lookup"),
+        ["advice_lookup key=[4, 3, 2, 1] count=2 values=[500, 600]"]
+    );
+    assert_eq!(
+        io_texts(&doc, "advice_read"),
+        ["advice_read offset=0 kind=adv_push count=2 values=[600, 500]"]
+    );
+}
+
+/// A lookup of an entry the program put into the advice map at run time
+/// (`adv.insert_mem`) succeeds in the VM, so it is recorded too, with its
+/// key; the entry's values are not declared, so the event says so rather
+/// than reporting none.
+#[test]
+fn test_advice_lookup_of_runtime_entry_is_recorded() {
+    let source = "begin\n    \
+                  push.5.6.7.8 mem_storew.0 dropw\n    \
+                  push.4 push.0 push.11.12.13.14\n    \
+                  adv.insert_mem\n    \
+                  adv.push_mapval\n    \
+                  dropw drop drop\n    \
+                  adv_push.4\n    \
+                  dropw\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_advice_lookup_of_runtime_entry_is_recorded",
+        "advice_runtime_key.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        io_texts(&doc, "advice_lookup"),
+        ["advice_lookup key=[14, 13, 12, 11] values=unknown"]
+    );
+    assert_eq!(
+        io_texts(&doc, "advice_read"),
+        ["advice_read offset=0 kind=adv_push count=4 values=[8, 7, 6, 5]"]
+    );
+}
+
+/// Every iteration of a loop body is a step of its own, whatever the
+/// body's layout: a one-instruction body on its own line (`add.3`), a
+/// one-line body of several instructions, and a whole `repeat` on one
+/// line.  Each step's after-state is that iteration's result.
+#[test]
+fn test_loop_bodies_record_one_step_per_iteration() {
+    let source = "begin\n    \
+                  push.0\n    \
+                  repeat.4\n        \
+                  add.3\n    \
+                  end\n    \
+                  push.4 push.1\n    \
+                  while.true\n        \
+                  sub.1 dup neq.0\n    \
+                  end\n    \
+                  drop repeat.3 add.1 end\n    \
+                  drop\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_loop_bodies_record_one_step_per_iteration",
+        "loop_bodies.masm",
+        source,
+    ) else {
+        return;
+    };
+    let tops = |line: i64| -> Vec<[i64; 4]> {
+        steps_in(&doc, "#exec::#main")
+            .into_iter()
+            .filter(|e| e["line"].as_i64() == Some(line))
+            .map(final_top4)
+            .collect()
+    };
+    assert_eq!(
+        tops(4),
+        [[3, 0, 0, 0], [6, 0, 0, 0], [9, 0, 0, 0], [12, 0, 0, 0]],
+        "repeat.4 with a one-instruction body"
+    );
+    assert_eq!(
+        tops(8),
+        [[1, 3, 12, 0], [1, 2, 12, 0], [1, 1, 12, 0], [0, 0, 12, 0]],
+        "while.true with a one-line body"
+    );
+    // `drop` and the first `add.1` share the line's first step; each
+    // later `add.1` iteration starts one more.
+    assert_eq!(
+        tops(10),
+        [[13, 0, 0, 0], [14, 0, 0, 0], [15, 0, 0, 0]],
+        "a whole repeat on one line"
+    );
+}
+
+/// RECORDER BUG: a procedure inlined (`exec`) from two callers is entered
+/// before its caller.  The assembler inlines `exec` targets, and an
+/// asmop names only the innermost procedure, so when `h` (called first
+/// thing by both `a` and `b`) runs, the recorder cannot tell which caller
+/// it runs under: it opens `h` under `#main` and then nests `a` and `b`
+/// inside `h`.  The chain pre-pass resolves only statically unique
+/// chains.  Spec-correct twin: `#main` calls `a`, which calls `h`; then
+/// `b`, which calls `h`; each frame closes before its caller's.
+#[test]
+#[ignore = "RECORDER BUG: a shared inlined callee is entered before its caller (asmops name only the innermost procedure)"]
+fn test_shared_inlined_callee_nests_under_each_caller() {
+    let source = "proc.h.0\n    push.1 add\nend\n\n\
+                  proc.a.0\n    exec.h\n    push.2 add\nend\n\n\
+                  proc.b.0\n    exec.h\n    push.3 add\nend\n\n\
+                  begin\n    push.0\n    exec.a\n    exec.b\n    drop drop\nend\n";
+    let Some(doc) = record_source_and_dump(
+        "test_shared_inlined_callee_nests_under_each_caller",
+        "shared_callee.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        observed_call_sequence(&doc),
+        [
+            "<toplevel>",
+            "#exec::#main",
+            "#exec::a",
+            "#exec::h",
+            "#exec::b",
+            "#exec::h"
+        ]
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        [
+            "#exec::h",
+            "#exec::a",
+            "#exec::h",
+            "#exec::b",
+            "#exec::#main",
+            "<toplevel>"
+        ]
+    );
+    let h_depths: Vec<i64> = steps_in(&doc, "#exec::h")
+        .iter()
+        .map(|s| s["depth"].as_i64().expect("depth"))
+        .collect();
+    assert_eq!(h_depths, [3, 3], "h runs one level below a and b");
+}
+
+/// RECORDER BUG, same class as
+/// `test_shared_inlined_callee_nests_under_each_caller`: `c` runs first
+/// thing in `a`, so it is entered before `a`, under `#main`; `a` and then
+/// `b` are opened above it, and when they return execution lands back
+/// in the `c` frame that already ran.  Spec-correct twin: `#main` calls
+/// `a`, which calls `c`; then `b`, which calls `a`, which calls `c`.
+#[test]
+#[ignore = "RECORDER BUG: an inlined callee that runs first is entered before its caller, and later returns land in its finished frame"]
+fn test_inlined_callee_frames_close_before_their_callers() {
+    let source = "proc.c.0\n    push.1 drop\nend\n\n\
+                  proc.a.0\n    exec.c\n    push.2 drop\nend\n\n\
+                  proc.b.0\n    push.3 drop\n    exec.a\n    push.4 drop\nend\n\n\
+                  begin\n    push.0\n    exec.a\n    exec.b\n    drop\nend\n";
+    let Some(doc) = record_source_and_dump(
+        "test_inlined_callee_frames_close_before_their_callers",
+        "inlined_callee_frames.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        observed_call_sequence(&doc),
+        [
+            "<toplevel>",
+            "#exec::#main",
+            "#exec::a",
+            "#exec::c",
+            "#exec::b",
+            "#exec::a",
+            "#exec::c"
+        ]
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        [
+            "#exec::c",
+            "#exec::a",
+            "#exec::c",
+            "#exec::a",
+            "#exec::b",
+            "#exec::#main",
+            "<toplevel>"
+        ]
     );
 }

@@ -14,7 +14,8 @@ use miden_assembly::Assembler;
 use miden_core::crypto::merkle::{MerkleStore, MerkleTree};
 use miden_core::{Felt, Word};
 use miden_processor::{
-    AdviceInputs, AsmOpInfo, DefaultHost, MemAdviceProvider, StackInputs, VmState, execute_iter,
+    AdviceInputs, AsmOpInfo, DefaultHost, MemAdviceProvider, Operation, StackInputs, VmState,
+    execute_iter,
 };
 use miden_stdlib::StdLibrary;
 
@@ -192,7 +193,8 @@ pub struct MidenTracer {
     /// Miden "felt" type id (registered once).
     felt_type_id: Option<codetracer_trace_types::TypeId>,
     /// Miden "Word" type id -- a 4-felt compound value emitted as
-    /// `ValueRecord::Sequence` after every `mem_loadw` / `loc_loadw`.
+    /// `ValueRecord::Sequence` after every Word load or store
+    /// (`mem_loadw` / `loc_loadw` / `mem_storew` / `loc_storew`).
     word_type_id: Option<codetracer_trace_types::TypeId>,
 }
 
@@ -407,8 +409,7 @@ impl MidenTracer {
         tracer.felt_type_id = Some(felt_type_id);
 
         // Register the "Word" type -- the canonical 4-felt Miden
-        // compound value surfaced after every `mem_loadw` /
-        // `loc_loadw`.
+        // compound value surfaced after every Word load or store.
         let word_type_id =
             TraceWriter::ensure_type_id(tracer.writer.as_writer_mut(), TypeKind::Seq, "Word");
         tracer.word_type_id = Some(word_type_id);
@@ -469,20 +470,20 @@ impl MidenTracer {
         let mut current_bare_proc: String = String::new();
         let mut current_is_rust: bool = false;
         let mut corr_emitted: bool = false;
-        // The op_str that started the most recent step we emitted.  When
-        // execution stays on the same line but revisits this op_str
-        // AFTER having moved past it (saw a different op since the
-        // step), it means a `repeat.N` body (or any other backwards
-        // branch into the same source line) has wrapped to a new
-        // iteration — without this signal the line-change dedup below
-        // would collapse every iteration into a single step event,
-        // which the GUI's step-over cannot navigate through.  Requiring
-        // `step_moved_past_first` guards against legitimate single-line
-        // bodies where the same op appears twice in a row (e.g. `add
-        // add` on one line) without an actual loop-back. See
-        // `test_control_flow_repeat_emits_step_per_iteration`.
-        let mut step_first_op: Option<String> = None;
-        let mut step_moved_past_first: bool = false;
+        // The instructions the current step has run, each identified by
+        // its op and the byte offset of its source span.  When execution
+        // stays on the same line but runs one of them again, a loop body
+        // (`repeat.N` is unrolled, `while.true` branches back) has wrapped
+        // to a new iteration, and that iteration starts a new step --
+        // without this signal the line-change dedup below would collapse
+        // every iteration into a single step event, which the GUI's
+        // step-over cannot navigate through.  The source span tells a
+        // loop-back apart from a later instruction with the same text on
+        // the same line (the second `push.0` of `push.0 push.1 push.0`),
+        // and covers a one-instruction body (`add.3` alone on its line)
+        // and a whole loop on one line (`drop repeat.3 add.1 end`).  See
+        // `test_loop_bodies_record_one_step_per_iteration`.
+        let mut step_instrs: Vec<(String, u32)> = Vec::new();
         // Local slots of the current frame that a `loc_store.N` has
         // written. Only those are reported: an unwritten slot holds
         // whatever an earlier frame left at that address.
@@ -528,34 +529,54 @@ impl MidenTracer {
         // navigable in the calltrace pane.
         let mut vm_error: Option<String> = None;
 
-        // Pending Word value harvested at the LAST cycle of a
-        // multi-cycle Word-load asmop (`loc_loadw`, which is 3
-        // cycles, sometimes 4).  The recorder normally only
-        // processes cycle_idx == 1 of each asmop, but the
-        // post-load state for `loc_loadw` only materialises at
-        // cycle_idx == num_cycles, so we capture the word here
-        // and emit it as a `register_variable_with_full_value`
-        // on the next cycle_idx == 1 boundary (which is the next
-        // asmop's BEFORE-state -- i.e. the post-loadw state).
+        // A Word value loaded or stored by a Word memory asmop
+        // (`mem_loadw`, `loc_loadw`, `mem_storew`, `loc_storew`) and an
+        // advice-tape read (`adv_push.N`, `adv_loadw`, `adv_pipe`) are
+        // both harvested on the cycle that completes
+        // the instruction, when the loaded or lifted felts are on top
+        // of the operand stack.  A multi-cycle instruction completes
+        // after its step was registered, so the value is recorded at
+        // once, in the step of the line that performed it.  A
+        // one-cycle instruction completes on its first cycle, before
+        // its step is registered, so the value waits here and is
+        // recorded right after the step, in the same cycle.
         let mut pending_word: Option<Vec<i64>> = None;
 
-        // Pending advice-tape read.  Captured at the LAST cycle of
-        // an `adv_push.N` / `adv_loadw` asmop where the lifted
-        // values are now visible on top of the operand stack.  The
-        // pending event is drained on the next cycle_idx == 1
-        // boundary as a `register_special_event(EventLogKind::Read,
-        // ...)` so the read surfaces in the io_event channel
-        // (parallel to the Cairo `EventLogKind::Error` routing for
-        // panics, but tagged with the `advice_read` discriminator
-        // in the content payload so downstream tooling can filter
-        // on the advice-tape source).
+        // Advice-tape reads surface in the io_event channel as
+        // `register_special_event(EventLogKind::Read, "advice_read",
+        // content)` (parallel to the `EventLogKind::Error` routing for
+        // VM errors), with the `advice_read` discriminator leading the
+        // content so downstream tooling can filter on the advice-tape
+        // source.  The content is
+        // `advice_read offset=N kind=K count=C values=[v0, v1, ...]`:
+        // N is the number of felts the program consumed from the advice
+        // stack before this read (every `adv_push.N`, `adv_loadw` and
+        // `adv_pipe` pops felts; nothing else does), K the reading
+        // instruction, C the number of felts popped, and the values are
+        // the operand-stack top after the read (Miden lands them
+        // reversed; `adv_pipe` lands its two words as the top eight).
+        // Instructions that push onto the advice stack (a map lookup,
+        // the u32/u64 division helpers) do not move N, so N is a
+        // consumption count and equals a position in the declared
+        // `# advice_stack:` only while nothing has been pushed.
         //
-        // The content payload format is `advice_read offset=N
-        // values=[v0, v1, ...]` so the (offset, value) pair
-        // demanded by the M10 strict-pin requirement is captured
-        // without depending on a trace-format upstream change to
-        // add a dedicated `AdviceRead` variant to `EventLogKind`.
-        let mut pending_advice_read: Option<String> = None;
+        // An advice-map lookup (`adv.push_mapval`, `adv.push_mapvaln`)
+        // surfaces the same way under the `advice_lookup` discriminator,
+        // with content `advice_lookup key=[k0, k1, k2, k3] count=C
+        // values=[v0, v1, ...]`: the key is the operand-stack top word
+        // the lookup used (top first, as the stack holds it) and the
+        // values are the map entry it found, in map order, which the
+        // instruction pushes onto the advice stack for later reads.  The
+        // values come from the program's `# advice_map:` declarations,
+        // the later one winning for a key declared twice, as in the
+        // advice provider.  When they cannot (the key is not declared,
+        // or an `adv.insert_*` has written the map at run time) the
+        // content is `advice_lookup key=[k0, k1, k2, k3] values=unknown`:
+        // the recorder does not see the provider's map.
+        let mut pending_advice_event: Option<(&'static str, String)> = None;
+        let mut advice_offset: u64 = 0;
+        let advice_map = parse_advice_map(source_map.source_code());
+        let mut advice_map_written = false;
 
         // The most recent operand-stack top (`stack[0]`) observed at a
         // processed asmop boundary.  When a callee returns, Miden's
@@ -580,6 +601,12 @@ impl MidenTracer {
         // reflect the caller's pre-call operand stack rather than cycle-1
         // internal micro-ops (like `loc_store`'s `fmp` offset push).
         let mut last_completed_stack: Vec<i64> = Vec::new();
+        // Inserted-cycle bookkeeping for the current asmop (see the loop
+        // head): how many RESPAN / padding NOOP cycles ran inside it, and,
+        // once its nominal last cycle is reached early, the asmop plus the
+        // number of its own operations still to run before it completes.
+        let mut inserted_in_asmop: u8 = 0;
+        let mut deferred_completion: Option<(AsmOpInfo, u8)> = None;
 
         for result in vm_state_iter {
             let state: VmState = match result {
@@ -590,65 +617,135 @@ impl MidenTracer {
                 }
             };
 
-            let asmop: Option<&AsmOpInfo> = state.asmop.as_ref();
-
-            // Skip cycles without assembly-level info.
-            let asmop = match asmop {
-                Some(a) => a,
-                None => continue,
+            // An asmop's `num_cycles` is fixed at assembly time and counts
+            // only the instruction's own operations.  When the MAST builder
+            // later splits the block into operation batches, the processor
+            // runs cycles of its own inside the instruction's window: a
+            // `RESPAN` between batches, a `NOOP` after an immediate-value
+            // operation that ends an operation group, and padding `NOOP`s
+            // at the end of a batch (miden-processor 0.14
+            // `execute_op_batch`).  Each such cycle pushes one of the
+            // instruction's operations past `cycle_idx == num_cycles`, onto
+            // a cycle that carries no asmop.  Count the inserted cycles seen
+            // inside the current asmop and treat the cycle of its last own
+            // operation as its final cycle, so post-op values are sampled
+            // after the instruction has finished.
+            let deferred_asmop: AsmOpInfo;
+            let (asmop, completes_deferred): (&AsmOpInfo, bool) = match state.asmop.as_ref() {
+                Some(a) => {
+                    // A new asmop starting while an earlier one still has
+                    // trailing operations pending cannot happen (they
+                    // precede the next asmop's first cycle); drop the stale
+                    // entry rather than misattribute it.
+                    deferred_completion = None;
+                    (a, false)
+                }
+                None => match deferred_completion.take() {
+                    // A further inserted cycle among the trailing ones.
+                    Some((a, remaining)) if is_inserted_cycle(state.op.as_ref(), &a) => {
+                        deferred_completion = Some((a, remaining));
+                        continue;
+                    }
+                    Some((a, 1)) => {
+                        deferred_asmop = a;
+                        (&deferred_asmop, true)
+                    }
+                    Some((a, remaining)) => {
+                        deferred_completion = Some((a, remaining - 1));
+                        continue;
+                    }
+                    // Skip cycles without assembly-level info.
+                    None => continue,
+                },
             };
-
-            // Capture the post-load Word from the LAST cycle of a
-            // multi-cycle word-load (loc_loadw); for single-cycle
-            // mem_loadw this also fires (cycle_idx == 1 == num_cycles)
-            // so the pending_word path covers both kinds of word
-            // load.  We harvest unconditionally here -- the emission
-            // happens on the next cycle_idx == 1 boundary below.
-            if asmop.cycle_idx() == asmop.num_cycles()
-                && is_word_load(asmop.op())
-                && state.stack.len() >= 4
-            {
-                pending_word = Some((0..4).map(|i| state.stack[i].as_int() as i64).collect());
+            if !completes_deferred {
+                if asmop.cycle_idx() == 1 {
+                    inserted_in_asmop = 0;
+                } else if is_inserted_cycle(state.op.as_ref(), asmop) {
+                    inserted_in_asmop += 1;
+                }
             }
+            let at_nominal_last = asmop.cycle_idx() == asmop.num_cycles();
+            if !completes_deferred && at_nominal_last && inserted_in_asmop > 0 {
+                deferred_completion = Some((asmop.clone(), inserted_in_asmop));
+            }
+            // True on the cycle after which the instruction's operations
+            // have all run.
+            let completes_asmop = completes_deferred || (at_nominal_last && inserted_in_asmop == 0);
+            // One-cycle instructions are completed inside the first-cycle
+            // path below (after their step is registered); every other
+            // completion is handled here.
+            let completed_by_first_cycle_path = !completes_deferred && asmop.cycle_idx() == 1;
 
-            // Capture the values lifted from the advice tape at the
-            // LAST cycle of an advice-stack op so the post-pop
-            // operand stack reflects the just-lifted felts.  The
-            // pending event is drained on the next cycle_idx == 1
-            // boundary (mirroring the `pending_word` path).
-            if asmop.cycle_idx() == asmop.num_cycles() {
+            // Word loads and stores, RPO digests, and advice-tape reads
+            // (see `pending_word`).
+            if completes_asmop
+                && let Some(at) = recorded_word_position(asmop.op())
+                && state.stack.len() >= at + 4
+            {
+                let word: Vec<i64> = (at..at + 4)
+                    .map(|i| state.stack[i].as_int() as i64)
+                    .collect();
+                if completed_by_first_cycle_path {
+                    pending_word = Some(word);
+                } else {
+                    register_word(
+                        self.writer.as_writer_mut(),
+                        word,
+                        felt_type_id,
+                        word_type_id,
+                    );
+                }
+            }
+            if completes_asmop {
                 let op_for_capture = asmop.op();
-                if let Some(n) = parse_adv_push_count(op_for_capture) {
-                    let n_us = n as usize;
-                    if state.stack.len() >= n_us {
-                        let values: Vec<i64> =
-                            (0..n_us).map(|i| state.stack[i].as_int() as i64).collect();
-                        // Format is parsable by downstream tooling:
-                        // `advice_read kind=adv_push count=N values=[v0, v1, ...]`.
-                        // The leading `advice_read` discriminator
-                        // makes filtering on the advice-tape source
-                        // unambiguous in the io_event stream.
-                        let mut content = format!("advice_read kind=adv_push count={n} values=[");
-                        for (i, v) in values.iter().enumerate() {
-                            if i > 0 {
-                                content.push_str(", ");
-                            }
-                            content.push_str(&format!("{v}"));
-                        }
-                        content.push(']');
-                        pending_advice_read = Some(content);
+                let read: Option<(&str, u32)> =
+                    if let Some(n) = parse_adv_push_count(op_for_capture) {
+                        Some(("adv_push", n))
+                    } else if is_adv_loadw(op_for_capture) {
+                        Some(("adv_loadw", 4))
+                    } else if op_for_capture == "adv_pipe" {
+                        Some(("adv_pipe", 8))
+                    } else {
+                        None
+                    };
+                if let Some((kind, n)) = read
+                    && state.stack.len() >= n as usize
+                {
+                    let values: Vec<String> = (0..n as usize)
+                        .map(|i| (state.stack[i].as_int() as i64).to_string())
+                        .collect();
+                    let content = format!(
+                        "advice_read offset={advice_offset} kind={kind} count={n} values=[{}]",
+                        values.join(", ")
+                    );
+                    advice_offset += u64::from(n);
+                    if completed_by_first_cycle_path {
+                        pending_advice_event = Some(("advice_read", content));
+                    } else {
+                        TraceWriter::register_special_event(
+                            self.writer.as_writer_mut(),
+                            EventLogKind::Read,
+                            "advice_read",
+                            &content,
+                        );
                     }
-                } else if is_adv_loadw(op_for_capture) && state.stack.len() >= 4 {
-                    let values: Vec<i64> = (0..4).map(|i| state.stack[i].as_int() as i64).collect();
-                    let mut content = String::from("advice_read kind=adv_loadw count=4 values=[");
-                    for (i, v) in values.iter().enumerate() {
-                        if i > 0 {
-                            content.push_str(", ");
-                        }
-                        content.push_str(&format!("{v}"));
+                }
+                if is_advice_map_lookup(op_for_capture) && state.stack.len() >= 4 {
+                    let content = advice_lookup_content(&state, &advice_map, advice_map_written);
+                    if completed_by_first_cycle_path {
+                        pending_advice_event = Some(("advice_lookup", content));
+                    } else {
+                        TraceWriter::register_special_event(
+                            self.writer.as_writer_mut(),
+                            EventLogKind::Read,
+                            "advice_lookup",
+                            &content,
+                        );
                     }
-                    content.push(']');
-                    pending_advice_read = Some(content);
+                }
+                if op_for_capture.starts_with("adv.insert_") {
+                    advice_map_written = true;
                 }
             }
 
@@ -656,11 +753,11 @@ impl MidenTracer {
             // cycle ran; report the slot from that state, inside the
             // step of the line that stored it. (A one-cycle store is
             // handled after its step is registered, further below.)
-            if asmop.cycle_idx() == asmop.num_cycles()
-                && asmop.cycle_idx() != 1
-                && let Some(slot) = parse_loc_store(asmop.op())
+            if completes_asmop
+                && !completed_by_first_cycle_path
+                && let Some(slots) = parse_loc_store(asmop.op())
             {
-                active_locals.insert(slot);
+                active_locals.extend(slots);
                 emit_active_locals(
                     self.writer.as_writer_mut(),
                     &state,
@@ -673,8 +770,7 @@ impl MidenTracer {
             }
 
             // Capture post-op operand stack at the final cycle of each asmop.
-            let is_last_cycle = asmop.cycle_idx() == asmop.num_cycles();
-            if is_last_cycle && asmop.cycle_idx() != 1 {
+            if completes_asmop && !completed_by_first_cycle_path {
                 let d = state.stack.len().min(4);
                 last_completed_stack.clear();
                 for i in 0..d {
@@ -695,7 +791,7 @@ impl MidenTracer {
             }
 
             // Only process the first cycle of each assembly instruction to avoid duplicates.
-            if asmop.cycle_idx() != 1 {
+            if completes_deferred || asmop.cycle_idx() != 1 {
                 continue;
             }
 
@@ -705,9 +801,9 @@ impl MidenTracer {
             let bare_ctx = bare_proc_name(&context_name).to_string();
 
             // -- Resolve source location -------------------------------------------------
-            let masm_line = if let Some(loc) = asm_ref.location() {
+            let (masm_line, instr_start) = if let Some(loc) = asm_ref.location() {
                 let start_byte: u32 = loc.start.into();
-                source_map.byte_to_line(start_byte)
+                (source_map.byte_to_line(start_byte), start_byte)
             } else {
                 // No location info — skip.
                 continue;
@@ -761,9 +857,16 @@ impl MidenTracer {
                         TraceWriter::register_call(self.writer.as_writer_mut(), new_fn_id, vec![]);
                         synthesised_main_call = true;
                     } else if let Some(chain) = chain_from_main(&parent_map, bare)
-                        && chain.len() > 2
+                        && chain.len() >= 2
                     {
-                        for ancestor in &chain[1..chain.len() - 1] {
+                        // The first asmop ran inside a procedure the
+                        // program reaches through a statically unique
+                        // `exec` chain from `#main` (the assembler inlined
+                        // the callers, so they never surface on their
+                        // own).  Enter every frame of the chain, `#main`
+                        // included, and keep them on the caller stack so
+                        // each closes when control comes back to it.
+                        for ancestor in &chain[..chain.len() - 1] {
                             let prefixed = format!("#exec::{}", ancestor);
                             let fid = function_ids.get(&prefixed).copied().unwrap_or_else(|| {
                                 let f = TraceWriter::ensure_function_id(
@@ -783,8 +886,12 @@ impl MidenTracer {
                     }
                 }
                 if let Some(ref prev_ctx) = prev_context_name {
-                    if context_stack.last().map(|s| s.as_str()) == Some(&context_name) {
-                        context_stack.pop();
+                    if context_stack.iter().any(|c| c == &context_name) {
+                        // Control came back to a frame on the caller stack.  Usually it is the
+                        // direct caller, but when that caller was inlined and ended with the
+                        // callee (`compute` in `proc.compute exec.outer end`) its own exit never
+                        // surfaces, so close every frame above the one control returned to.  Each
+                        // closed frame returns the value its callee left on top of the stack.
                         let ret_val = match last_stack_top {
                             Some(i) => ValueRecord::Int {
                                 i,
@@ -792,16 +899,15 @@ impl MidenTracer {
                             },
                             None => NONE_VALUE,
                         };
-                        TraceWriter::register_return(self.writer.as_writer_mut(), ret_val);
-                    } else if synthesised_chain_leaf
-                        && bare_proc_name(&context_name) == "#main"
-                        && !context_stack.iter().any(|c| bare_proc_name(c) == "#main")
-                    {
-                        while context_stack.pop().is_some() {
-                            TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
+                        while let Some(caller) = context_stack.pop() {
+                            TraceWriter::register_return(
+                                self.writer.as_writer_mut(),
+                                ret_val.clone(),
+                            );
+                            if caller == context_name {
+                                break;
+                            }
                         }
-                        TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
-                        synthesised_chain_leaf = false;
                     } else {
                         let caller_invokes_both = context_stack
                             .last()
@@ -882,8 +988,8 @@ impl MidenTracer {
             // -- Emit step on line change OR loop-iteration restart ---------------------
             let cur_loc = (step_path.clone(), step_line);
             let loc_changed = prev_loc.as_ref() != Some(&cur_loc);
-            let iteration_wrap =
-                !loc_changed && step_moved_past_first && step_first_op.as_deref() == Some(op_str);
+            let this_instr = (op_str.to_string(), instr_start);
+            let iteration_wrap = !loc_changed && step_instrs.contains(&this_instr);
             if loc_changed || iteration_wrap {
                 TraceWriter::register_step(
                     self.writer.as_writer_mut(),
@@ -891,8 +997,7 @@ impl MidenTracer {
                     Line(step_line as i64),
                 );
                 prev_loc = Some(cur_loc);
-                step_first_op = Some(op_str.to_string());
-                step_moved_past_first = false;
+                step_instrs.clear();
                 if !corr_emitted
                     && let Some((ref proc_t, ref boundary, ref key, ref show_val, ref var_name)) =
                         annotations.corr_recv
@@ -909,12 +1014,11 @@ impl MidenTracer {
                     });
                     corr_emitted = true;
                 }
-            } else if step_first_op.as_deref() != Some(op_str) {
-                step_moved_past_first = true;
             }
+            step_instrs.push(this_instr);
 
             // -- Emit stack top values as variables --------------------------------------
-            if is_last_cycle {
+            if completes_asmop {
                 let stack_depth = state.stack.len().min(4);
                 last_completed_stack.clear();
                 for i in 0..stack_depth {
@@ -937,39 +1041,21 @@ impl MidenTracer {
                 last_stack_top = last_completed_stack.first().copied();
             }
 
-            let word_to_emit: Option<Vec<i64>> = if let Some(w) = pending_word.take() {
-                Some(w)
-            } else if is_word_load(op_str) && asmop.num_cycles() == 1 && state.stack.len() >= 4 {
-                Some((0..4).map(|i| state.stack[i].as_int() as i64).collect())
-            } else {
-                None
-            };
-            if let Some(elements) = word_to_emit {
-                let elements: Vec<ValueRecord> = elements
-                    .into_iter()
-                    .map(|i| ValueRecord::Int {
-                        i,
-                        type_id: felt_type_id,
-                    })
-                    .collect();
-                let word_value = ValueRecord::Sequence {
-                    elements,
-                    is_slice: false,
-                    type_id: word_type_id,
-                };
-                TraceWriter::register_variable_with_full_value(
+            if let Some(word) = pending_word.take() {
+                register_word(
                     self.writer.as_writer_mut(),
-                    "word",
-                    word_value,
+                    word,
+                    felt_type_id,
+                    word_type_id,
                 );
             }
 
             // -- Drain pending advice-tape read ------------------------------------------
-            if let Some(content) = pending_advice_read.take() {
+            if let Some((tag, content)) = pending_advice_event.take() {
                 TraceWriter::register_special_event(
                     self.writer.as_writer_mut(),
                     EventLogKind::Read,
-                    "advice_read",
+                    tag,
                     &content,
                 );
             }
@@ -984,10 +1070,11 @@ impl MidenTracer {
                 &current_bare_proc,
                 annotations,
             );
-            if asmop.num_cycles() == 1
-                && let Some(slot) = parse_loc_store(op_str)
+            if completes_asmop
+                && asmop.num_cycles() == 1
+                && let Some(slots) = parse_loc_store(op_str)
             {
-                active_locals.insert(slot);
+                active_locals.extend(slots);
                 emit_active_locals(
                     self.writer.as_writer_mut(),
                     &state,
@@ -1064,6 +1151,32 @@ fn stage_call_args(
     }
 }
 
+/// Record a loaded Word (top of the operand stack, top first) as the
+/// `word` variable of the current step.
+fn register_word(
+    writer: &mut dyn TraceWriter,
+    word: Vec<i64>,
+    felt_type_id: codetracer_trace_types::TypeId,
+    word_type_id: codetracer_trace_types::TypeId,
+) {
+    let elements: Vec<ValueRecord> = word
+        .into_iter()
+        .map(|i| ValueRecord::Int {
+            i,
+            type_id: felt_type_id,
+        })
+        .collect();
+    TraceWriter::register_variable_with_full_value(
+        writer,
+        "word",
+        ValueRecord::Sequence {
+            elements,
+            is_slice: false,
+            type_id: word_type_id,
+        },
+    );
+}
+
 /// Parse `loc_store.N` from an op string, returning the slot number N.
 /// Register `local[N]` (or mapped Rust variable name) for every written slot.
 fn emit_active_locals(
@@ -1100,9 +1213,16 @@ fn emit_active_locals(
     }
 }
 
-fn parse_loc_store(op: &str) -> Option<u32> {
+/// The local slots a local store writes: `loc_store.N` writes slot N,
+/// `loc_storew.N` the four slots N..N+4 of the stored Word.
+fn parse_loc_store(op: &str) -> Option<std::ops::Range<u32>> {
+    if let Some(n) = op.strip_prefix("loc_storew.") {
+        let n = n.parse::<u32>().ok()?;
+        return Some(n..n.checked_add(4)?);
+    }
     op.strip_prefix("loc_store.")
         .and_then(|s| s.parse::<u32>().ok())
+        .map(|n| n..n + 1)
 }
 
 /// Parse `# advice_stack: V0, V1, V2, ...` declarations from a MASM
@@ -1426,19 +1546,99 @@ fn is_adv_loadw(op: &str) -> bool {
     op == "adv_loadw"
 }
 
-/// Returns true if the op string is a Word-level memory load
-/// (`mem_loadw`, `mem_loadw.<addr>`, `loc_loadw.<slot>`) -- the
-/// instruction that surfaces a 4-felt Word as the top of the
-/// operand stack.  After such an op, the top four stack felts are
-/// the canonical Miden Word value and the recorder surfaces them
-/// as a `ValueRecord::Sequence` (the Miden compound value
-/// analogous to a Cairo felt-word, a Move struct, or an EVM
-/// 256-bit word).
-fn is_word_load(op: &str) -> bool {
-    op == "mem_loadw"
-        || op.starts_with("mem_loadw.")
-        || op == "loc_loadw"
-        || op.starts_with("loc_loadw.")
+/// Returns true if the op string is an advice-map lookup, which pushes
+/// the map entry keyed by the operand-stack top word onto the advice
+/// stack.
+fn is_advice_map_lookup(op: &str) -> bool {
+    op == "adv.push_mapval" || op == "adv.push_mapvaln"
+}
+
+/// The `advice_lookup` event content for a lookup whose key is the
+/// operand-stack top word.  The values are the declared entry for the key
+/// (the last declaration wins, as in the advice provider) unless the key
+/// is undeclared or `map_written` says an `adv.insert_*` changed the map
+/// at run time; then the content says `values=unknown`.
+fn advice_lookup_content(
+    state: &VmState,
+    advice_map: &[(miden_core::crypto::hash::RpoDigest, Vec<Felt>)],
+    map_written: bool,
+) -> String {
+    // The stack holds a Word's last element on top.
+    let key_elements: [Felt; 4] = [
+        state.stack[3],
+        state.stack[2],
+        state.stack[1],
+        state.stack[0],
+    ];
+    let key = miden_core::crypto::hash::RpoDigest::new(key_elements);
+    let key_text: Vec<String> = (0..4)
+        .map(|i| (state.stack[i].as_int() as i64).to_string())
+        .collect();
+    let declared = advice_map.iter().rfind(|(k, _)| *k == key);
+    match declared {
+        Some((_, values)) if !map_written => {
+            let value_text: Vec<String> = values
+                .iter()
+                .map(|v| (v.as_int() as i64).to_string())
+                .collect();
+            format!(
+                "advice_lookup key=[{}] count={} values=[{}]",
+                key_text.join(", "),
+                values.len(),
+                value_text.join(", ")
+            )
+        }
+        _ => format!("advice_lookup key=[{}] values=unknown", key_text.join(", ")),
+    }
+}
+
+/// Returns true if the op string is a Word-level memory access: a load
+/// (`mem_loadw`, `mem_loadw.<addr>`, `loc_loadw.<slot>`), which leaves
+/// the loaded Word on top of the operand stack, or a store
+/// (`mem_storew`, `mem_storew.<addr>`, `loc_storew.<slot>`), which
+/// writes the top Word and leaves it there.  After such an op, the top
+/// four stack felts are the Word that was read or written, and the
+/// recorder surfaces them as a `ValueRecord::Sequence` (the Miden
+/// compound value analogous to a Cairo felt-word, a Move struct, or an
+/// EVM 256-bit word).
+fn is_word_access(op: &str) -> bool {
+    ["mem_loadw", "loc_loadw", "mem_storew", "loc_storew"]
+        .iter()
+        .any(|base| op == *base || op.strip_prefix(base).is_some_and(|r| r.starts_with('.')))
+}
+
+/// Whether the cycle that ran `op` inside (or just after) `asmop`'s window
+/// was inserted by the processor rather than being one of the
+/// instruction's own operations.  `RESPAN` is never emitted by an
+/// instruction.  miden-assembly 0.14 emits `NOOP` only as the whole
+/// one-operation expansion of an instruction (`nop`, `exp.1`, and in
+/// debug mode `breakpoint`; `add.0`, `mul.1`, a rotate or shift by 0 and
+/// similar identities emit a `NOOP` too but carry no asmop of their
+/// own), so a `NOOP` inside a longer instruction's window is a
+/// group-boundary or batch-padding cycle.
+fn is_inserted_cycle(op: Option<&Operation>, asmop: &AsmOpInfo) -> bool {
+    match op {
+        Some(Operation::Respan) => true,
+        Some(Operation::Noop) => asmop.num_cycles() > 1,
+        _ => false,
+    }
+}
+
+/// Where the Word an instruction produces sits on the operand stack
+/// once it completes, for the instructions whose result the recorder
+/// surfaces as a `word` value: Word memory accesses (see
+/// [`is_word_access`]) and the RPO hash instructions.  `hash` and
+/// `hmerge` leave their digest on top.  `hperm` leaves the whole
+/// 12-felt state, top first; RPO's digest is the state's
+/// `DIGEST_RANGE` (elements 4..8), the second word from the top, which
+/// stdlib's `squeeze_digest` (`dropw swapw dropw`) keeps.
+fn recorded_word_position(op: &str) -> Option<usize> {
+    match op {
+        "hash" | "hmerge" => Some(0),
+        "hperm" => Some(4),
+        _ if is_word_access(op) => Some(0),
+        _ => None,
+    }
 }
 
 /// Distinguishes the three Miden procedure-invocation forms:
@@ -1674,10 +1874,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_recorded_word_position() {
+        assert_eq!(recorded_word_position("hash"), Some(0));
+        assert_eq!(recorded_word_position("hmerge"), Some(0));
+        assert_eq!(recorded_word_position("hperm"), Some(4));
+        assert_eq!(recorded_word_position("mem_storew.100"), Some(0));
+        assert_eq!(recorded_word_position("loc_loadw.0"), Some(0));
+        assert_eq!(recorded_word_position("mem_store.100"), None);
+        assert_eq!(recorded_word_position("mem_storewx"), None);
+        assert_eq!(recorded_word_position("add"), None);
+    }
+
+    #[test]
     fn test_parse_loc_store() {
-        assert_eq!(parse_loc_store("loc_store.0"), Some(0));
-        assert_eq!(parse_loc_store("loc_store.3"), Some(3));
-        assert_eq!(parse_loc_store("loc_store.42"), Some(42));
+        assert_eq!(parse_loc_store("loc_store.0"), Some(0..1));
+        assert_eq!(parse_loc_store("loc_store.3"), Some(3..4));
+        assert_eq!(parse_loc_store("loc_store.42"), Some(42..43));
+        assert_eq!(parse_loc_store("loc_storew.4"), Some(4..8));
+        assert_eq!(parse_loc_store("loc_loadw.0"), None);
         assert_eq!(parse_loc_store("loc_load.0"), None);
         assert_eq!(parse_loc_store("push.10"), None);
         assert_eq!(parse_loc_store("add"), None);
