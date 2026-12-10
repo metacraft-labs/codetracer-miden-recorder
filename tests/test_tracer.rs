@@ -4918,17 +4918,14 @@ fn test_falcon_signature_test_via_ct_print_full() {
 
     // ----- No execution error event surfaced (verify succeeded) ------
     // A failed `rpo_falcon512::verify` would route through
-    // `EventLogKind::Error` (the recorder's vm-error path).
+    // `EventLogKind::Error` (the recorder's vm-error path), which
+    // ct-print labels with the canonical variant name `Error` -- the
+    // same label the assertion-failure tests pin.
     let error_events: Vec<&serde_json::Value> = doc["events"]
         .as_array()
         .expect("events array")
         .iter()
-        .filter(|e| {
-            e["kind"] == "io"
-                && e["io_kind"]
-                    .as_str()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("ioerror"))
-        })
+        .filter(|e| e["kind"] == "io" && e["io_kind"].as_str() == Some("Error"))
         .collect();
     assert_eq!(
         error_events.len(),
