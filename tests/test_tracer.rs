@@ -7590,7 +7590,11 @@ fn test_stack_manipulation_test_post_shuffle_snapshot() {
 // ---- hash_primitives_test.masm -------------------------------------------
 
 /// Each hash op is one Call/Return pair, and its output digest is
-/// recorded as a 4-felt Word equal to the miden-crypto reference.
+/// recorded as a 4-felt Word equal to the miden-crypto reference.  The
+/// fixture wraps each op in a procedure of its own (input staging, then
+/// the op); the pair is that procedure's, one entry and one exit with no
+/// frame between them, so the op's RPO rounds sit under one call.  (An inline `hash`
+/// opens no frame of its own; whether it should is an open question.)
 #[test]
 fn test_hash_primitives_test_rpo_digest_pinned() {
     let Some((doc, _)) = record_and_dump_full(
@@ -7600,6 +7604,7 @@ fn test_hash_primitives_test_rpo_digest_pinned() {
         return;
     };
     let calls = observed_call_sequence(&doc);
+    let exits = observed_exit_sequence(&doc);
     // (procedure, line, top word after the op, digest).  `hash` and
     // `hmerge` leave their digest on top; `hperm` leaves the whole
     // 12-felt state, whose digest is the second word.
@@ -7615,6 +7620,26 @@ fn test_hash_primitives_test_rpo_digest_pinned() {
             calls.iter().filter(|c| c.as_str() == f).count(),
             1,
             "{f}: one call_entry for the whole op (RPO rounds aggregated)"
+        );
+        assert_eq!(
+            exits.iter().filter(|c| c.as_str() == f).count(),
+            1,
+            "{f}: one call_exit closes the op's call"
+        );
+        // No frame opens inside the op's call: its RPO rounds are not
+        // split into calls of their own.
+        let events = doc["events"].as_array().unwrap();
+        let entry = events
+            .iter()
+            .position(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some(f))
+            .unwrap_or_else(|| panic!("{f} call_entry"));
+        let inside: Vec<&serde_json::Value> = events[entry + 1..]
+            .iter()
+            .take_while(|e| e["kind"] != "call_exit")
+            .collect();
+        assert!(
+            inside.iter().all(|e| e["kind"] == "step"),
+            "{f}: only steps inside the op's call: {inside:?}"
         );
         let step = the_step(&doc, f, line);
         assert_eq!(final_top4(step), top, "{f}: top word after the op");
@@ -7641,7 +7666,7 @@ fn test_hash_primitives_test_rpo_digest_pinned() {
 /// Merkle ops are Call/Return pairs that capture root, index and leaf,
 /// and the root after `mtree_set` equals the miden-crypto reference.
 #[test]
-#[ignore = "call_entry args stage only the top four stack felts, so the 4-felt root below depth and index is cut to two felts"]
+#[ignore = "call_entry args stage only the top four stack felts, so the 4-felt root below depth and index is cut to two felts and the new leaf below the root is not staged"]
 fn test_merkle_tree_test_root_after_set_pinned() {
     use miden_crypto::merkle::MerkleTree;
     use miden_crypto::{Felt, ZERO};
@@ -7694,20 +7719,30 @@ fn test_merkle_tree_test_root_after_set_pinned() {
         .collect();
     assert_eq!(words, vec![root_after.to_vec(); 2], "root after mtree_set");
 
-    // Each op's call_entry carries depth, index and the whole root.
-    for (f, index) in [("#exec::mtree_get_op", 1), ("#exec::mtree_set_op", 3)] {
+    let entry_args = |f: &str| -> Vec<i64> {
         let entry = doc["events"]
             .as_array()
             .unwrap()
             .iter()
             .find(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some(f))
             .unwrap_or_else(|| panic!("{f} call_entry"));
-        let args: Vec<i64> = entry["args"]
+        entry["args"]
             .as_array()
             .unwrap()
             .iter()
             .map(|a| a["value"]["i"].as_i64().expect("Int arg"))
-            .collect();
+            .collect()
+    };
+    // mtree_verify takes the leaf on top: [3, 0, 0, 0] at index 2.
+    assert_eq!(
+        &entry_args("#exec::mtree_verify_op")[..4],
+        &word_as_stack_top4(&leaf(3)),
+        "mtree_verify_op: the leaf it verifies"
+    );
+    // Each op's call_entry carries depth, index and the whole root;
+    // mtree_set's also carries the new leaf, [9, 0, 0, 0].
+    for (f, index) in [("#exec::mtree_get_op", 1), ("#exec::mtree_set_op", 3)] {
+        let args = entry_args(f);
         assert_eq!(&args[..2], &[2, index], "{f}: depth and index");
         for felt in root_before {
             assert!(
@@ -7716,6 +7751,10 @@ fn test_merkle_tree_test_root_after_set_pinned() {
             );
         }
     }
+    assert!(
+        entry_args("#exec::mtree_set_op").contains(&9),
+        "mtree_set_op: the new leaf must be among its args"
+    );
 }
 
 // ---- advice_tape_test.masm -----------------------------------------------
@@ -8121,4 +8160,55 @@ fn test_loop_bodies_record_one_step_per_iteration() {
         [[13, 0, 0, 0], [14, 0, 0, 0], [15, 0, 0, 0]],
         "a whole repeat on one line"
     );
+}
+
+/// RECORDER BUG: a procedure inlined (`exec`) from two callers is entered
+/// before its caller.  The assembler inlines `exec` targets, and an
+/// asmop names only the innermost procedure, so when `h` (called first
+/// thing by both `a` and `b`) runs, the recorder cannot tell which caller
+/// it runs under: it opens `h` under `#main` and then nests `a` and `b`
+/// inside `h`.  The chain pre-pass resolves only statically unique
+/// chains.  Spec-correct twin: `#main` calls `a`, which calls `h`; then
+/// `b`, which calls `h`; each frame closes before its caller's.
+#[test]
+#[ignore = "RECORDER BUG: a shared inlined callee is entered before its caller (asmops name only the innermost procedure)"]
+fn test_shared_inlined_callee_nests_under_each_caller() {
+    let source = "proc.h.0\n    push.1 add\nend\n\n\
+                  proc.a.0\n    exec.h\n    push.2 add\nend\n\n\
+                  proc.b.0\n    exec.h\n    push.3 add\nend\n\n\
+                  begin\n    push.0\n    exec.a\n    exec.b\n    drop drop\nend\n";
+    let Some(doc) = record_source_and_dump(
+        "test_shared_inlined_callee_nests_under_each_caller",
+        "shared_callee.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        observed_call_sequence(&doc),
+        [
+            "<toplevel>",
+            "#exec::#main",
+            "#exec::a",
+            "#exec::h",
+            "#exec::b",
+            "#exec::h"
+        ]
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        [
+            "#exec::h",
+            "#exec::a",
+            "#exec::h",
+            "#exec::b",
+            "#exec::#main",
+            "<toplevel>"
+        ]
+    );
+    let h_depths: Vec<i64> = steps_in(&doc, "#exec::h")
+        .iter()
+        .map(|s| s["depth"].as_i64().expect("depth"))
+        .collect();
+    assert_eq!(h_depths, [3, 3], "h runs one level below a and b");
 }
