@@ -2745,11 +2745,9 @@ fn test_local_word_ops_test_via_ct_print_full() {
     );
 
     // ----- Find the `word` Sequence value -----------------------------
-    // For loc_loadw (multi-cycle), the recorder's pending_word
-    // drain emits at the NEXT cycle_idx==1 boundary -- which
-    // lands on the `drop` op back in #main (line 27 in the
-    // fixture).  Find ANY step that carries a `word` variable so
-    // the test stays robust to small fixture line shifts.
+    // The loaded word belongs to the step of the line that loaded it:
+    // `loc_loadw.0` on line 18 inside `word_local`, not whatever line
+    // runs after the (multi-cycle) load finishes.
     let events = doc["events"].as_array().expect("events array");
     let word_step = events
         .iter()
@@ -2762,6 +2760,11 @@ fn test_local_word_ops_test_via_ct_print_full() {
                     .any(|v| v["varname"] == "word")
         })
         .expect("expected exactly one step carrying a `word` variable");
+    assert_eq!(
+        (word_step["function"].as_str(), word_step["line"].as_i64()),
+        (Some("#exec::word_local"), Some(18)),
+        "the word must be recorded at the loc_loadw.0 line",
+    );
     let word_var = word_step["vars"]
         .as_array()
         .expect("vars array")
@@ -3631,11 +3634,53 @@ fn test_stdlib_imports_test_via_ct_print_full() {
 
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
-    // The stdlib u64 ops still surface every felt as Int (no
-    // typed-u64 ValueRecord variant has landed); pinning Int
-    // explicitly makes a future tagged-u64 surface a hard test
-    // failure rather than a silent decode shape change.
-    assert_all_values_are_int(&doc);
+    // `std::sys::truncate_stack` saves the top word with
+    // `loc_storew.0` and restores it with `loc_loadw.0`: that load is
+    // the trace's only Word value, the u64 result word [2, 0, 3, 8].
+    let words: Vec<(String, Vec<i64>)> = doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| {
+            let f = e["function"].as_str().unwrap_or("?").to_string();
+            e["vars"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["varname"] == "word")
+                .map(move |v| {
+                    let elements = v["value"]["elements"]
+                        .as_array()
+                        .expect("word elements")
+                        .iter()
+                        .map(|x| x["i"].as_i64().expect("Int element"))
+                        .collect();
+                    (f.clone(), elements)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        words,
+        vec![("std::sys::truncate_stack".to_string(), vec![2, 0, 3, 8])],
+        "the one Word value is truncate_stack's restored top word",
+    );
+    // Every other value is a felt Int (no typed-u64 ValueRecord
+    // variant has landed); pinning Int explicitly makes a future
+    // tagged-u64 surface a hard test failure rather than a silent
+    // decode shape change.
+    let mut without_words = doc.clone();
+    for ev in without_words["events"]
+        .as_array_mut()
+        .expect("events array")
+        .iter_mut()
+    {
+        if let Some(vars) = ev["vars"].as_array_mut() {
+            vars.retain(|v| v["varname"] != "word");
+        }
+    }
+    assert_all_values_are_int(&without_words);
 
     // ----- Function table: full module-qualified stdlib entries -------
     // The strict spec for this test: stdlib procedures appear
@@ -4688,12 +4733,9 @@ fn test_advice_tape_test_via_ct_print_full() {
 
     // ----- Per-event io_kind / payload pinning -----------------------
     // Walk the io_event sequence and pin EVERY event's io_kind and
-    // exact text payload.  The strict spec requires "advice-tape
-    // reads surface as a distinct AdviceRead or AdviceLookup event
-    // class with the read offset and value captured" -- pinning
-    // both the discriminator (`advice_read kind=adv_push|adv_loadw`)
-    // and the values list satisfies that contract without needing
-    // a dedicated `EventLogKind::AdviceRead` upstream variant.
+    // exact text payload: the `advice_read` discriminator, the
+    // advice-stack offset the read starts at (felts popped by the
+    // earlier reads), the reading instruction, and the values read.
     let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
     assert_eq!(io_events.len(), 4, "exactly 4 advice-tape io_events");
 
@@ -4710,13 +4752,13 @@ fn test_advice_tape_test_via_ct_print_full() {
     // First adv_push.1 lifts the first declared value (10).
     assert_eq!(
         io_events[0]["text"].as_str(),
-        Some("advice_read kind=adv_push count=1 values=[10]"),
+        Some("advice_read offset=0 kind=adv_push count=1 values=[10]"),
         "first adv_push.1 must lift the first declared advice value (10)",
     );
     // Second adv_push.1 lifts the next declared value (20).
     assert_eq!(
         io_events[1]["text"].as_str(),
-        Some("advice_read kind=adv_push count=1 values=[20]"),
+        Some("advice_read offset=1 kind=adv_push count=1 values=[20]"),
         "second adv_push.1 must lift the second declared advice value (20)",
     );
     // adv_push.4 pops 4 values from the advice stack and lands
@@ -4724,16 +4766,33 @@ fn test_advice_tape_test_via_ct_print_full() {
     // Declared values 30, 40, 50, 60 land as [60, 50, 40, 30].
     assert_eq!(
         io_events[2]["text"].as_str(),
-        Some("advice_read kind=adv_push count=4 values=[60, 50, 40, 30]"),
+        Some("advice_read offset=2 kind=adv_push count=4 values=[60, 50, 40, 30]"),
         "adv_push.4 must lift the next four declared values reversed",
     );
     // adv_loadw pops the next 4 (70, 80, 90, 100) and overwrites
     // the top word with the reversed sequence.
     assert_eq!(
         io_events[3]["text"].as_str(),
-        Some("advice_read kind=adv_loadw count=4 values=[100, 90, 80, 70]"),
+        Some("advice_read offset=6 kind=adv_loadw count=4 values=[100, 90, 80, 70]"),
         "adv_loadw must lift the next four declared values reversed",
     );
+
+    // ----- Each read belongs to the line that performed it -----------
+    // adv_push.1 (line 39), adv_push.1 (40), adv_push.4 (41) and
+    // adv_loadw (46): a multi-cycle read must not be attributed to the
+    // step of whatever line runs after it.
+    let read_lines: Vec<i64> = io_events
+        .iter()
+        .map(|ev| {
+            let id = ev["step_id"].as_i64().expect("io step_id");
+            events
+                .iter()
+                .find(|e| e["kind"] == "step" && e["step_index"].as_i64() == Some(id))
+                .and_then(|e| e["line"].as_i64())
+                .expect("io event's step")
+        })
+        .collect();
+    assert_eq!(read_lines, vec![39, 40, 41, 46], "line of each advice read");
 
     // ----- Parser unit-test: declared values round-trip --------------
     // The recorder's `parse_advice_stack` consumes the header
@@ -5641,19 +5700,20 @@ fn test_merkle_tree_test_via_ct_print_full() {
 
     // ----- Post-mtree_set R_new word: pins the reference root_b ------
     // The fixture stages R_new through `mem_storew.100 mem_loadw.100`
-    // so the recorder's `pending_word` drain emits a typed
-    // `word` value carrying all four R_new felts at the
-    // subsequent asmop boundary (line 138 = `dropw`).  The word
+    // so the recorder emits a typed `word` value carrying all four
+    // R_new felts in the step of the loading line (line 135 =
+    // `mem_loadw.100`, whose immediate address makes it a
+    // multi-cycle instruction).  The word
     // elements appear in stack order (top-down): word[0]=R_new[3],
     // word[1]=R_new[2], word[2]=R_new[1], word[3]=R_new[0].
     let post_set_word_step = events
         .iter()
         .find(|e| {
             e["kind"] == "step"
-                && e["line"].as_i64() == Some(138)
+                && e["line"].as_i64() == Some(135)
                 && e["function"].as_str() == Some("#exec::#main")
         })
-        .expect("expected step at line 138 carrying the post-mtree_set word");
+        .expect("expected step at line 135 carrying the post-mtree_set word");
     let word_var = post_set_word_step["vars"]
         .as_array()
         .expect("vars array")
@@ -6144,17 +6204,17 @@ fn test_transaction_note_consume_test_via_ct_print_full() {
 
     let expected_io_payloads: [&str; 9] = [
         // Note 1: tag=0xCAFE, key=0, value=42
-        "advice_read kind=adv_push count=1 values=[51966]",
-        "advice_read kind=adv_push count=1 values=[0]",
-        "advice_read kind=adv_push count=1 values=[42]",
+        "advice_read offset=0 kind=adv_push count=1 values=[51966]",
+        "advice_read offset=1 kind=adv_push count=1 values=[0]",
+        "advice_read offset=2 kind=adv_push count=1 values=[42]",
         // Note 2: tag=0xCAFE, key=1, value=99
-        "advice_read kind=adv_push count=1 values=[51966]",
-        "advice_read kind=adv_push count=1 values=[1]",
-        "advice_read kind=adv_push count=1 values=[99]",
+        "advice_read offset=3 kind=adv_push count=1 values=[51966]",
+        "advice_read offset=4 kind=adv_push count=1 values=[1]",
+        "advice_read offset=5 kind=adv_push count=1 values=[99]",
         // Note 3: tag=0xCAFE, key=2, value=7
-        "advice_read kind=adv_push count=1 values=[51966]",
-        "advice_read kind=adv_push count=1 values=[2]",
-        "advice_read kind=adv_push count=1 values=[7]",
+        "advice_read offset=6 kind=adv_push count=1 values=[51966]",
+        "advice_read offset=7 kind=adv_push count=1 values=[2]",
+        "advice_read offset=8 kind=adv_push count=1 values=[7]",
     ];
     for (i, expected) in expected_io_payloads.iter().enumerate() {
         assert_eq!(
@@ -7157,9 +7217,9 @@ fn test_merkle_tree_test_root_after_set_pinned() {
 
 /// Advice-stack reads are io events of their own class (`Read`, tagged
 /// `advice_read`) that capture the values read and the tape offset they
-/// were read from.
+/// were read from; an advice-map lookup is recorded as well.
 #[test]
-#[ignore = "advice reads record the values but not the advice-stack offset they were read from"]
+#[ignore = "the fixture performs no advice-map lookup, and the recorder records none"]
 fn test_advice_tape_test_advice_read_event_class() {
     let Some((doc, _)) = record_and_dump_full(
         "test_advice_tape_test_advice_read_event_class",
@@ -7171,14 +7231,12 @@ fn test_advice_tape_test_advice_read_event_class() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["kind"] == "io")
+        .filter(|e| e["kind"] == "io" && e["metadata"] == "advice_read")
         .collect();
     let texts: Vec<&str> = reads.iter().map(|e| e["text"].as_str().unwrap()).collect();
     assert!(
-        reads
-            .iter()
-            .all(|e| e["io_kind"] == "Read" && e["metadata"] == "advice_read"),
-        "every advice read is a Read event tagged advice_read: {reads:?}"
+        reads.iter().all(|e| e["io_kind"] == "Read"),
+        "every advice read is a Read event: {reads:?}"
     );
     // The tape is 10, 20, ..., 120: adv_push.1, adv_push.1, adv_push.4,
     // adv_loadw read from offsets 0, 1, 2 and 6.
@@ -7191,6 +7249,13 @@ fn test_advice_tape_test_advice_read_event_class() {
             "advice read must record its tape offset {offset}: {text}"
         );
     }
+    let lookups = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "io" && e["metadata"] == "advice_lookup")
+        .count();
+    assert_eq!(lookups, 1, "the advice-map lookup must be recorded");
 }
 
 // ---- assertion_error_codes_test.masm -------------------------------------

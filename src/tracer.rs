@@ -529,34 +529,32 @@ impl MidenTracer {
         // navigable in the calltrace pane.
         let mut vm_error: Option<String> = None;
 
-        // Pending Word value harvested at the LAST cycle of a
-        // multi-cycle Word-load asmop (`loc_loadw`, which is 3
-        // cycles, sometimes 4).  The recorder normally only
-        // processes cycle_idx == 1 of each asmop, but the
-        // post-load state for `loc_loadw` only materialises at
-        // cycle_idx == num_cycles, so we capture the word here
-        // and emit it as a `register_variable_with_full_value`
-        // on the next cycle_idx == 1 boundary (which is the next
-        // asmop's BEFORE-state -- i.e. the post-loadw state).
+        // A Word value loaded by a word-load asmop (`mem_loadw`,
+        // `loc_loadw`) and an advice-tape read (`adv_push.N`,
+        // `adv_loadw`) are both harvested on the cycle that completes
+        // the instruction, when the loaded or lifted felts are on top
+        // of the operand stack.  A multi-cycle instruction completes
+        // after its step was registered, so the value is recorded at
+        // once, in the step of the line that performed it.  A
+        // one-cycle instruction completes on its first cycle, before
+        // its step is registered, so the value waits here and is
+        // recorded right after the step, in the same cycle.
         let mut pending_word: Option<Vec<i64>> = None;
 
-        // Pending advice-tape read.  Captured at the LAST cycle of
-        // an `adv_push.N` / `adv_loadw` asmop where the lifted
-        // values are now visible on top of the operand stack.  The
-        // pending event is drained on the next cycle_idx == 1
-        // boundary as a `register_special_event(EventLogKind::Read,
-        // ...)` so the read surfaces in the io_event channel
-        // (parallel to the Cairo `EventLogKind::Error` routing for
-        // panics, but tagged with the `advice_read` discriminator
-        // in the content payload so downstream tooling can filter
-        // on the advice-tape source).
-        //
-        // The content payload format is `advice_read offset=N
-        // values=[v0, v1, ...]` so the (offset, value) pair
-        // demanded by the M10 strict-pin requirement is captured
-        // without depending on a trace-format upstream change to
-        // add a dedicated `AdviceRead` variant to `EventLogKind`.
+        // Advice-tape reads surface in the io_event channel as
+        // `register_special_event(EventLogKind::Read, "advice_read",
+        // content)` (parallel to the `EventLogKind::Error` routing for
+        // VM errors), with the `advice_read` discriminator leading the
+        // content so downstream tooling can filter on the advice-tape
+        // source.  The content is
+        // `advice_read offset=N kind=K count=C values=[v0, v1, ...]`:
+        // N is the advice-stack offset the read starts at -- the number
+        // of felts the earlier recorded reads popped -- K the reading
+        // instruction, C the number of felts popped, and the values are
+        // the operand-stack top after the read (Miden lands them
+        // reversed).
         let mut pending_advice_read: Option<String> = None;
+        let mut advice_offset: u64 = 0;
 
         // The most recent operand-stack top (`stack[0]`) observed at a
         // processed asmop boundary.  When a callee returns, Miden's
@@ -650,54 +648,51 @@ impl MidenTracer {
             // completion is handled here.
             let completed_by_first_cycle_path = !completes_deferred && asmop.cycle_idx() == 1;
 
-            // Capture the post-load Word from the LAST cycle of a
-            // multi-cycle word-load (loc_loadw); for single-cycle
-            // mem_loadw this also fires (cycle_idx == 1 == num_cycles)
-            // so the pending_word path covers both kinds of word
-            // load.  We harvest unconditionally here -- the emission
-            // happens on the next cycle_idx == 1 boundary below.
+            // Word loads and advice-tape reads (see `pending_word`).
             if completes_asmop && is_word_load(asmop.op()) && state.stack.len() >= 4 {
-                pending_word = Some((0..4).map(|i| state.stack[i].as_int() as i64).collect());
+                let word: Vec<i64> = (0..4).map(|i| state.stack[i].as_int() as i64).collect();
+                if completed_by_first_cycle_path {
+                    pending_word = Some(word);
+                } else {
+                    register_word(
+                        self.writer.as_writer_mut(),
+                        word,
+                        felt_type_id,
+                        word_type_id,
+                    );
+                }
             }
-
-            // Capture the values lifted from the advice tape at the
-            // LAST cycle of an advice-stack op so the post-pop
-            // operand stack reflects the just-lifted felts.  The
-            // pending event is drained on the next cycle_idx == 1
-            // boundary (mirroring the `pending_word` path).
             if completes_asmop {
                 let op_for_capture = asmop.op();
-                if let Some(n) = parse_adv_push_count(op_for_capture) {
-                    let n_us = n as usize;
-                    if state.stack.len() >= n_us {
-                        let values: Vec<i64> =
-                            (0..n_us).map(|i| state.stack[i].as_int() as i64).collect();
-                        // Format is parsable by downstream tooling:
-                        // `advice_read kind=adv_push count=N values=[v0, v1, ...]`.
-                        // The leading `advice_read` discriminator
-                        // makes filtering on the advice-tape source
-                        // unambiguous in the io_event stream.
-                        let mut content = format!("advice_read kind=adv_push count={n} values=[");
-                        for (i, v) in values.iter().enumerate() {
-                            if i > 0 {
-                                content.push_str(", ");
-                            }
-                            content.push_str(&format!("{v}"));
-                        }
-                        content.push(']');
+                let read: Option<(&str, u32)> =
+                    if let Some(n) = parse_adv_push_count(op_for_capture) {
+                        Some(("adv_push", n))
+                    } else if is_adv_loadw(op_for_capture) {
+                        Some(("adv_loadw", 4))
+                    } else {
+                        None
+                    };
+                if let Some((kind, n)) = read
+                    && state.stack.len() >= n as usize
+                {
+                    let values: Vec<String> = (0..n as usize)
+                        .map(|i| (state.stack[i].as_int() as i64).to_string())
+                        .collect();
+                    let content = format!(
+                        "advice_read offset={advice_offset} kind={kind} count={n} values=[{}]",
+                        values.join(", ")
+                    );
+                    advice_offset += u64::from(n);
+                    if completed_by_first_cycle_path {
                         pending_advice_read = Some(content);
+                    } else {
+                        TraceWriter::register_special_event(
+                            self.writer.as_writer_mut(),
+                            EventLogKind::Read,
+                            "advice_read",
+                            &content,
+                        );
                     }
-                } else if is_adv_loadw(op_for_capture) && state.stack.len() >= 4 {
-                    let values: Vec<i64> = (0..4).map(|i| state.stack[i].as_int() as i64).collect();
-                    let mut content = String::from("advice_read kind=adv_loadw count=4 values=[");
-                    for (i, v) in values.iter().enumerate() {
-                        if i > 0 {
-                            content.push_str(", ");
-                        }
-                        content.push_str(&format!("{v}"));
-                    }
-                    content.push(']');
-                    pending_advice_read = Some(content);
                 }
             }
 
@@ -985,34 +980,12 @@ impl MidenTracer {
                 last_stack_top = last_completed_stack.first().copied();
             }
 
-            let word_to_emit: Option<Vec<i64>> = if let Some(w) = pending_word.take() {
-                Some(w)
-            } else if is_word_load(op_str)
-                && completes_asmop
-                && asmop.num_cycles() == 1
-                && state.stack.len() >= 4
-            {
-                Some((0..4).map(|i| state.stack[i].as_int() as i64).collect())
-            } else {
-                None
-            };
-            if let Some(elements) = word_to_emit {
-                let elements: Vec<ValueRecord> = elements
-                    .into_iter()
-                    .map(|i| ValueRecord::Int {
-                        i,
-                        type_id: felt_type_id,
-                    })
-                    .collect();
-                let word_value = ValueRecord::Sequence {
-                    elements,
-                    is_slice: false,
-                    type_id: word_type_id,
-                };
-                TraceWriter::register_variable_with_full_value(
+            if let Some(word) = pending_word.take() {
+                register_word(
                     self.writer.as_writer_mut(),
-                    "word",
-                    word_value,
+                    word,
+                    felt_type_id,
+                    word_type_id,
                 );
             }
 
@@ -1115,6 +1088,32 @@ fn stage_call_args(
         };
         let _ = TraceWriter::arg(writer, &name, value);
     }
+}
+
+/// Record a loaded Word (top of the operand stack, top first) as the
+/// `word` variable of the current step.
+fn register_word(
+    writer: &mut dyn TraceWriter,
+    word: Vec<i64>,
+    felt_type_id: codetracer_trace_types::TypeId,
+    word_type_id: codetracer_trace_types::TypeId,
+) {
+    let elements: Vec<ValueRecord> = word
+        .into_iter()
+        .map(|i| ValueRecord::Int {
+            i,
+            type_id: felt_type_id,
+        })
+        .collect();
+    TraceWriter::register_variable_with_full_value(
+        writer,
+        "word",
+        ValueRecord::Sequence {
+            elements,
+            is_slice: false,
+            type_id: word_type_id,
+        },
+    );
 }
 
 /// Parse `loc_store.N` from an op string, returning the slot number N.
