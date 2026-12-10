@@ -6477,3 +6477,815 @@ end
         "double_top call_entry must receive [107, 42, 0, 0] from store_and_add",
     );
 }
+
+// ===========================================================================
+// Construct-coverage claims: one test per claim
+// ===========================================================================
+//
+// Each test below checks one coverage claim against the decoded
+// `ct-print --full` document of a construct fixture.  The exact shape
+// of every fixture stays pinned by its `test_<fixture>_via_ct_print_full`
+// test above; these tests state the claim itself.  A claim the recorder
+// does not meet yet is `#[ignore]`d with the missing piece named in the
+// attribute -- run it with
+// `cargo test --test test_tracer -- --ignored <name>` to see it fail.
+// The ignored tests never replace a strict pin above.
+
+/// Steps attributed to `function`, in trace order.
+fn steps_in<'a>(doc: &'a serde_json::Value, function: &str) -> Vec<&'a serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"].as_str() == Some(function))
+        .collect()
+}
+
+/// Every value a step records under `varname`, in recording order.  A
+/// step that covers several asmops on one source line records one
+/// sample per asmop, so the last sample is the line's after-state.
+fn var_samples<'a>(step: &'a serde_json::Value, varname: &str) -> Vec<&'a serde_json::Value> {
+    step["vars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["varname"] == varname)
+        .map(|v| &v["value"])
+        .collect()
+}
+
+/// The stack top after the last asmop of `step`.
+fn final_top4(step: &serde_json::Value) -> [i64; 4] {
+    let mut out = [0i64; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let name = format!("stack[{i}]");
+        let last = var_samples(step, &name)
+            .last()
+            .copied()
+            .unwrap_or_else(|| panic!("step has no `{name}` sample: {step}"));
+        *slot = last["i"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("`{name}` is not an Int: {last}"));
+    }
+    out
+}
+
+/// The one step at (`function`, `line`), panicking unless there is
+/// exactly one.
+fn the_step<'a>(doc: &'a serde_json::Value, function: &str, line: i64) -> &'a serde_json::Value {
+    let matches: Vec<_> = steps_in(doc, function)
+        .into_iter()
+        .filter(|e| e["line"].as_i64() == Some(line))
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one step of {function} at line {line}"
+    );
+    matches[0]
+}
+
+fn function_table(doc: &serde_json::Value) -> Vec<String> {
+    doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .map(|f| f.as_str().expect("function name").to_string())
+        .collect()
+}
+
+/// The goldilocks prime `2^64 - 2^32 + 1`.
+const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
+
+/// How the recorder reports a canonical felt `u` in an `Int`: the u64
+/// bit pattern read as i64.
+fn felt_as_recorded(u: u64) -> i64 {
+    u as i64
+}
+
+/// `base^exp mod GOLDILOCKS_P`, by square-and-multiply on u128.
+fn goldilocks_pow(base: u64, mut exp: u64) -> u64 {
+    let p = GOLDILOCKS_P as u128;
+    let mut acc: u128 = 1;
+    let mut b = base as u128 % p;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc * b % p;
+        }
+        b = b * b % p;
+        exp >>= 1;
+    }
+    acc as u64
+}
+
+/// Record `source` written to a temporary `file_name` and return the
+/// `ct-print --full --strip-paths` document; `None` (after a `SKIP:`
+/// line) only when ct-print is missing.
+fn record_source_and_dump(
+    test_name: &str,
+    file_name: &str,
+    source: &str,
+) -> Option<serde_json::Value> {
+    let ct_print = ct_print_or_skip(test_name)?;
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source_path = tmp_dir.path().join(file_name);
+    std::fs::write(&source_path, source).expect("write temporary MASM source");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    codetracer_miden_recorder::recorder::record(&source_path, &out_dir)
+        .expect("recorder::record should succeed");
+    let ct_files: Vec<_> = std::fs::read_dir(&out_dir)
+        .expect("read out_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "ct"))
+        .collect();
+    assert_eq!(
+        ct_files.len(),
+        1,
+        "expected one .ct container in {out_dir:?}"
+    );
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON"))
+}
+
+// ---- stdlib_imports_test.masm --------------------------------------------
+
+/// Imported MASM-stdlib procedures appear in the function table under
+/// their module-qualified names, never bare, and each one that runs is
+/// entered (no call_entry is dropped for an imported procedure).
+#[test]
+fn test_stdlib_imports_test_module_qualified_names() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_stdlib_imports_test_module_qualified_names",
+        "stdlib_imports_test.masm",
+    ) else {
+        return;
+    };
+    let functions = function_table(&doc);
+    let calls = observed_call_sequence(&doc);
+    for qualified in [
+        "std::math::u64::overflowing_add",
+        "std::math::u64::wrapping_add",
+        "std::math::u64::wrapping_mul",
+        "std::sys::truncate_stack",
+    ] {
+        let bare = qualified.rsplit("::").next().unwrap();
+        let named: Vec<&String> = functions
+            .iter()
+            .filter(|f| f.rsplit("::").next() == Some(bare))
+            .collect();
+        assert_eq!(
+            named,
+            vec![qualified],
+            "`{bare}` must appear once, under its module path; functions={functions:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|c| c.as_str() == qualified).count(),
+            1,
+            "`{qualified}` runs once, so it must be entered once; calls={calls:?}"
+        );
+    }
+}
+
+// ---- field_arithmetic_test.masm ------------------------------------------
+
+/// Field arithmetic is recorded reduced modulo the goldilocks prime:
+/// `(p - 1) + 2` is 1, `1 - 2` is `p - 1`, `-7` is `p - 7`, and `inv(7)`
+/// is the multiplicative inverse computed here independently.
+#[test]
+fn test_field_arithmetic_test_goldilocks_reduction() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_field_arithmetic_test_goldilocks_reduction",
+        "field_arithmetic_test.masm",
+    ) else {
+        return;
+    };
+    let p = GOLDILOCKS_P;
+
+    // add_wrap pushes p-1 and 2, then adds: the samples of stack[0]
+    // along the line are the two operands and the reduced sum.
+    let add_wrap = steps_in(&doc, "#exec::add_wrap");
+    assert_eq!(add_wrap.len(), 1, "add_wrap is one line");
+    let samples: Vec<i64> = var_samples(add_wrap[0], "stack[0]")
+        .iter()
+        .map(|v| v["i"].as_i64().expect("Int"))
+        .collect();
+    assert_eq!(
+        samples,
+        vec![felt_as_recorded(p - 1), 2, 1],
+        "(p - 1) + 2 must be recorded as 1, not as the unreduced 2^64"
+    );
+
+    let only_step = |f: &str| {
+        let s = steps_in(&doc, f);
+        assert_eq!(s.len(), 1, "{f} is one line");
+        final_top4(s[0])[0]
+    };
+    assert_eq!(
+        only_step("#exec::sub_wrap"),
+        felt_as_recorded(p - 1),
+        "1 - 2 = p - 1"
+    );
+    assert_eq!(
+        only_step("#exec::neg_one"),
+        felt_as_recorded(p - 7),
+        "-7 = p - 7"
+    );
+
+    let inv7 = goldilocks_pow(7, p - 2);
+    assert_eq!(7u128 * inv7 as u128 % p as u128, 1, "reference inverse");
+    assert_eq!(
+        only_step("#exec::inv_pair"),
+        felt_as_recorded(inv7),
+        "inv(7) must be the goldilocks multiplicative inverse of 7"
+    );
+}
+
+// ---- u32_arithmetic_test.masm --------------------------------------------
+
+/// u32 results carry a 32-bit integer type, and the overflowing add
+/// leaves its overflow flag as a separate Int on the stack.
+#[test]
+#[ignore = "u32 results are recorded with the generic `felt` type; no 32-bit width is recorded"]
+fn test_u32_arithmetic_test_overflow_flag_present() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_u32_arithmetic_test_overflow_flag_present",
+        "u32_arithmetic_test.masm",
+    ) else {
+        return;
+    };
+    // 0xFFFFFFFE + 3 = 0x1_0000_0001: result 1, overflow flag 1, each
+    // its own stack slot.
+    let overflow = steps_in(&doc, "#exec::overflow_ops");
+    assert_eq!(overflow.len(), 1, "overflow_ops is one line");
+    let top = final_top4(overflow[0]);
+    assert_eq!(&top[..2], &[1, 1], "flag and wrapped result, as two Ints");
+
+    for proc_name in [
+        "#exec::wrap_ops",
+        "#exec::overflow_ops",
+        "#exec::bitwise_ops",
+    ] {
+        for step in steps_in(&doc, proc_name) {
+            let typed = step["vars"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["varname"] == "stack[0]")
+                .last()
+                .expect("stack[0] sample");
+            let type_name = typed["type_name"].as_str().unwrap_or("");
+            assert!(
+                type_name != "felt" && type_name.contains("32"),
+                "{proc_name}: a u32 result must carry a 32-bit integer type, got `{type_name}`"
+            );
+        }
+    }
+}
+
+// ---- boolean_predicates_test.masm ----------------------------------------
+
+/// Every predicate result is recorded as a `Bool` with the right truth
+/// value.
+#[test]
+#[ignore = "predicate results are recorded as Int 0/1; the recorder emits no Bool for Miden felts"]
+fn test_boolean_predicates_test_bool_value_record() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_boolean_predicates_test_bool_value_record",
+        "boolean_predicates_test.masm",
+    ) else {
+        return;
+    };
+    let expected = [
+        ("not_op", true),
+        ("and_op", true),
+        ("or_op", true),
+        ("xor_op", false),
+        ("eq_op", true),
+        ("neq_op", true),
+        ("lt_op", true),
+        ("gt_op", true),
+        ("lte_op", true),
+        ("gte_op", true),
+    ];
+    for (proc_name, truth) in expected {
+        let f = format!("#exec::{proc_name}");
+        let steps = steps_in(&doc, &f);
+        assert_eq!(steps.len(), 1, "{f} is one line");
+        let result = *var_samples(steps[0], "stack[0]").last().expect("stack[0]");
+        let recorded_truth = match result["kind"].as_str() {
+            Some("Bool") => result["b"].as_bool(),
+            Some("Int") => result["i"].as_i64().map(|i| i != 0),
+            _ => None,
+        };
+        assert_eq!(
+            recorded_truth,
+            Some(truth),
+            "{f} result truth value: {result}"
+        );
+        assert_eq!(
+            result["kind"].as_str(),
+            Some("Bool"),
+            "{f}: a predicate result must be recorded as Bool, got {result}"
+        );
+    }
+}
+
+// ---- memory_word_ops_test.masm -------------------------------------------
+
+/// Word-wide memory accesses are recorded as one Word value, both for
+/// the read (`mem_loadw`) and for the write (`mem_storew`).
+#[test]
+#[ignore = "only word loads are recorded as a Word; `mem_storew` records no Word value"]
+fn test_memory_word_ops_test_word_value_record() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_memory_word_ops_test_word_value_record",
+        "memory_word_ops_test.masm",
+    ) else {
+        return;
+    };
+    let word_of = |step: &serde_json::Value| -> Option<Vec<i64>> {
+        let w = *var_samples(step, "word").last()?;
+        assert_eq!(
+            w["kind"].as_str(),
+            Some("Sequence"),
+            "a Word is a Sequence: {w}"
+        );
+        Some(
+            w["elements"]
+                .as_array()
+                .expect("elements")
+                .iter()
+                .map(|e| e["i"].as_i64().expect("Int element"))
+                .collect(),
+        )
+    };
+    // `push.1 push.2 push.3 push.4` then `mem_storew` at address 200
+    // (line 31); `mem_loadw` reads it back at line 39.
+    assert_eq!(
+        word_of(the_step(&doc, "#exec::word_reader", 39)),
+        Some(vec![4, 3, 2, 1]),
+        "mem_loadw must record the loaded Word"
+    );
+    assert_eq!(
+        word_of(the_step(&doc, "#exec::word_writer", 31)),
+        Some(vec![4, 3, 2, 1]),
+        "mem_storew must record the stored Word, not four separate felts"
+    );
+}
+
+// ---- local_word_ops_test.masm --------------------------------------------
+
+/// Word-wide local accesses name each local slot they touch:
+/// `loc_storew.0` writes `local[0]` through `local[3]`.
+#[test]
+#[ignore = "only single-felt `loc_store.N` marks a local slot; `loc_storew.N` records no `local[N]`"]
+fn test_local_word_ops_test_slot_indexed_metadata() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_local_word_ops_test_slot_indexed_metadata",
+        "local_word_ops_test.masm",
+    ) else {
+        return;
+    };
+    // `push.10 push.20 push.30 push.40` then `loc_storew.0` (line 15).
+    let after_store: Vec<&serde_json::Value> = steps_in(&doc, "#exec::word_local")
+        .into_iter()
+        .filter(|s| s["line"].as_i64().is_some_and(|l| l >= 15))
+        .collect();
+    assert!(
+        !after_store.is_empty(),
+        "word_local has steps after its store"
+    );
+    let mut written: Vec<i64> = (0..4)
+        .map(|slot| {
+            let name = format!("local[{slot}]");
+            let v = after_store
+                .iter()
+                .flat_map(|s| var_samples(s, &name))
+                .next_back()
+                .unwrap_or_else(|| panic!("`{name}` must be recorded after loc_storew.0"));
+            v["i"].as_i64().expect("Int")
+        })
+        .collect();
+    written.sort_unstable();
+    assert_eq!(
+        written,
+        vec![10, 20, 30, 40],
+        "the four stored felts, one per slot"
+    );
+}
+
+// ---- if_else_branch_test.masm --------------------------------------------
+
+/// Both arms of `if.true ... else ... end` are recorded, each on its own
+/// source line, distinct from the branch-decision line.
+#[test]
+fn test_if_else_branch_test_both_arms_recorded() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_if_else_branch_test_both_arms_recorded",
+        "if_else_branch_test.masm",
+    ) else {
+        return;
+    };
+    // Line 35 is `if.true`, 36 the true arm (`push.111`), 38 the else
+    // arm (`push.222`).  `branch` runs with flag 1, then with flag 0.
+    let lines: Vec<i64> = steps_in(&doc, "#exec::branch")
+        .iter()
+        .map(|s| s["line"].as_i64().expect("line"))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![35, 36, 35, 38],
+        "decision, true arm, decision, else arm"
+    );
+    let branch_steps = steps_in(&doc, "#exec::branch");
+    assert_eq!(final_top4(branch_steps[1])[0], 111, "true arm pushes 111");
+    assert_eq!(final_top4(branch_steps[3])[0], 222, "else arm pushes 222");
+}
+
+// ---- loop_iteration_test.masm --------------------------------------------
+
+/// Each loop iteration produces its own step at every body line:
+/// `repeat.3` and a three-iteration `while.true` are not collapsed.
+#[test]
+fn test_loop_iteration_test_per_iteration_steps() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_loop_iteration_test_per_iteration_steps",
+        "loop_iteration_test.masm",
+    ) else {
+        return;
+    };
+    let count_at = |f: &str, line: i64| {
+        steps_in(&doc, f)
+            .iter()
+            .filter(|s| s["line"].as_i64() == Some(line))
+            .count()
+    };
+    // repeat.3 body: line 25.  while.true body: lines 35, 36, 37.
+    assert_eq!(
+        count_at("#exec::repeat_three", 25),
+        3,
+        "repeat.3 body, per iteration"
+    );
+    for line in [35, 36, 37] {
+        assert_eq!(
+            count_at("#exec::while_three", line),
+            3,
+            "while.true body line {line}, per iteration"
+        );
+    }
+    // The while condition counts down 2, 1, 0 (`loc_load.0 push.0 neq`
+    // on line 37): the flag is 1, 1, then 0 to leave the loop.
+    let flags: Vec<i64> = steps_in(&doc, "#exec::while_three")
+        .iter()
+        .filter(|s| s["line"].as_i64() == Some(37))
+        .map(|s| final_top4(s)[0])
+        .collect();
+    assert_eq!(flags, vec![1, 1, 0], "loop condition after each iteration");
+}
+
+// ---- stack_manipulation_test.masm ----------------------------------------
+
+/// After every line of `shuffle`, the recorded operand stack matches a
+/// reference model of the 16 visible elements -- not just the top four.
+#[test]
+#[ignore = "the recorder samples only the top four stack elements (stack[0..4])"]
+fn test_stack_manipulation_test_post_shuffle_snapshot() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_stack_manipulation_test_post_shuffle_snapshot",
+        "stack_manipulation_test.masm",
+    ) else {
+        return;
+    };
+    // Reference model of the operand stack (top first): `#main` runs
+    // `push.0` on the 16 zero inputs, then `exec.shuffle`.
+    let mut stack: Vec<i64> = vec![0; 17];
+    let apply = |stack: &mut Vec<i64>, line: i64| match line {
+        18 => {
+            for v in 1..=4 {
+                stack.insert(0, v);
+            }
+        }
+        23 => {
+            let v = stack[3];
+            stack.insert(0, v);
+        }
+        24 => {
+            stack.remove(0);
+        }
+        29 | 30 => stack.swap(0, 2),
+        35 => {
+            let v = stack.remove(3);
+            stack.insert(0, v);
+        }
+        36 => {
+            let v = stack.remove(0);
+            stack.insert(3, v);
+        }
+        41 => {
+            for _ in 0..4 {
+                stack.insert(0, 0);
+            }
+        }
+        46 | 50 => {
+            for _ in 0..4 {
+                stack.remove(0);
+            }
+        }
+        other => panic!("unexpected shuffle line {other}"),
+    };
+    let steps = steps_in(&doc, "#exec::shuffle");
+    let lines: Vec<i64> = steps.iter().map(|s| s["line"].as_i64().unwrap()).collect();
+    assert_eq!(lines, vec![18, 23, 24, 29, 30, 35, 36, 41, 46, 50]);
+    for step in steps {
+        let line = step["line"].as_i64().unwrap();
+        apply(&mut stack, line);
+        assert_eq!(
+            final_top4(step).to_vec(),
+            stack[..4].to_vec(),
+            "top four after line {line}"
+        );
+        for (i, want) in stack.iter().enumerate().take(16).skip(4) {
+            let name = format!("stack[{i}]");
+            let got = var_samples(step, &name)
+                .last()
+                .and_then(|v| v["i"].as_i64());
+            assert_eq!(got, Some(*want), "`{name}` after line {line}");
+        }
+    }
+}
+
+// ---- hash_primitives_test.masm -------------------------------------------
+
+/// Each hash op is one Call/Return pair, and its output digest is
+/// recorded as a 4-felt Word equal to the miden-crypto reference.
+#[test]
+#[ignore = "hash outputs are recorded as four separate stack felts, not as a Word value"]
+fn test_hash_primitives_test_rpo_digest_pinned() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_hash_primitives_test_rpo_digest_pinned",
+        "hash_primitives_test.masm",
+    ) else {
+        return;
+    };
+    let calls = observed_call_sequence(&doc);
+    for (f, line, reference) in {
+        let (h, p, m) = rpo_references_for_hash_fixture();
+        [
+            ("#exec::hash_op", 39, h),
+            ("#exec::hperm_op", 44, p),
+            ("#exec::hmerge_op", 49, m),
+        ]
+    } {
+        assert_eq!(
+            calls.iter().filter(|c| c.as_str() == f).count(),
+            1,
+            "{f}: one call_entry for the whole op (RPO rounds aggregated)"
+        );
+        let step = the_step(&doc, f, line);
+        assert_eq!(final_top4(step), reference, "{f}: digest on the stack");
+        let word = var_samples(step, "word")
+            .last()
+            .copied()
+            .unwrap_or_else(|| panic!("{f}: the digest must be recorded as a Word value"));
+        let elements: Vec<i64> = word["elements"]
+            .as_array()
+            .expect("Word elements")
+            .iter()
+            .map(|e| e["i"].as_i64().expect("Int"))
+            .collect();
+        assert_eq!(
+            elements,
+            reference.to_vec(),
+            "{f}: Word value of the digest"
+        );
+    }
+}
+
+// ---- merkle_tree_test.masm -----------------------------------------------
+
+/// Merkle ops are Call/Return pairs that capture root, index and leaf,
+/// and the root after `mtree_set` equals the miden-crypto reference.
+#[test]
+#[ignore = "call_entry args stage only the top four stack felts, so the 4-felt root below depth and index is cut to two felts"]
+fn test_merkle_tree_test_root_after_set_pinned() {
+    use miden_crypto::merkle::MerkleTree;
+    use miden_crypto::{Felt, ZERO};
+    let Some((doc, _)) = record_and_dump_full(
+        "test_merkle_tree_test_root_after_set_pinned",
+        "merkle_tree_test.masm",
+    ) else {
+        return;
+    };
+    let leaf = |v: u64| [Felt::new(v), ZERO, ZERO, ZERO];
+    let root_of = |leaves: Vec<[Felt; 4]>| -> [i64; 4] {
+        let tree = MerkleTree::new(leaves).expect("4-leaf tree");
+        word_as_stack_top4(tree.root().as_elements())
+    };
+    let root_before = root_of(vec![leaf(1), leaf(2), leaf(3), leaf(4)]);
+    let root_after = root_of(vec![leaf(1), leaf(2), leaf(3), leaf(9)]);
+
+    // The fixture's root literals are the reference root.
+    assert_eq!(
+        root_before,
+        [
+            felt_as_recorded(0x34054b3ff32fd689),
+            felt_as_recorded(0x080a78289af10043),
+            felt_as_recorded(0x9514b040776e6417),
+            felt_as_recorded(0x6696202345be0a88),
+        ],
+        "fixture root literals"
+    );
+
+    // mtree_get leaves the leaf at index 1, [2, 0, 0, 0], on top.
+    assert_eq!(
+        final_top4(the_step(&doc, "#exec::mtree_get_op", 54)),
+        word_as_stack_top4(&leaf(2)),
+        "mtree_get must surface leaf 1"
+    );
+
+    // The root after mtree_set, read back with mem_loadw.100 in #main.
+    let words: Vec<Vec<i64>> = steps_in(&doc, "#exec::#main")
+        .iter()
+        .flat_map(|s| var_samples(s, "word"))
+        .map(|w| {
+            w["elements"]
+                .as_array()
+                .expect("Word elements")
+                .iter()
+                .map(|e| e["i"].as_i64().expect("Int"))
+                .collect()
+        })
+        .collect();
+    assert_eq!(words, vec![root_after.to_vec()], "root after mtree_set");
+
+    // Each op's call_entry carries depth, index and the whole root.
+    for (f, index) in [("#exec::mtree_get_op", 1), ("#exec::mtree_set_op", 3)] {
+        let entry = doc["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "call_entry" && e["function"].as_str() == Some(f))
+            .unwrap_or_else(|| panic!("{f} call_entry"));
+        let args: Vec<i64> = entry["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["value"]["i"].as_i64().expect("Int arg"))
+            .collect();
+        assert_eq!(&args[..2], &[2, index], "{f}: depth and index");
+        for felt in root_before {
+            assert!(
+                args.contains(&felt),
+                "{f}: root felt {felt} missing from args {args:?}"
+            );
+        }
+    }
+}
+
+// ---- advice_tape_test.masm -----------------------------------------------
+
+/// Advice-stack reads are io events of their own class (`Read`, tagged
+/// `advice_read`) that capture the values read and the tape offset they
+/// were read from.
+#[test]
+#[ignore = "advice reads record the values but not the advice-stack offset they were read from"]
+fn test_advice_tape_test_advice_read_event_class() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_advice_tape_test_advice_read_event_class",
+        "advice_tape_test.masm",
+    ) else {
+        return;
+    };
+    let reads: Vec<&serde_json::Value> = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .collect();
+    let texts: Vec<&str> = reads.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert!(
+        reads
+            .iter()
+            .all(|e| e["io_kind"] == "Read" && e["metadata"] == "advice_read"),
+        "every advice read is a Read event tagged advice_read: {reads:?}"
+    );
+    // The tape is 10, 20, ..., 120: adv_push.1, adv_push.1, adv_push.4,
+    // adv_loadw read from offsets 0, 1, 2 and 6.
+    let values = ["[10]", "[20]", "[60, 50, 40, 30]", "[100, 90, 80, 70]"];
+    assert_eq!(texts.len(), values.len(), "{texts:?}");
+    for ((text, value), offset) in texts.iter().zip(values).zip([0, 1, 2, 6]) {
+        assert!(text.ends_with(&format!("values={value}")), "{text}");
+        assert!(
+            text.contains(&format!("offset={offset} ")),
+            "advice read must record its tape offset {offset}: {text}"
+        );
+    }
+}
+
+// ---- assertion_error_codes_test.masm -------------------------------------
+
+/// Each failing assertion form -- `assert`, `assertz`, `assert_eq` --
+/// surfaces as one `Error` io event whose payload carries the
+/// assertion's `err=` annotation.  A program stops at its first failed
+/// assertion, so each form is recorded from its own variant of the
+/// fixture's `boom` procedure.
+#[test]
+fn test_assertion_error_codes_test_codes_preserved() {
+    let base = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test-programs/masm/assertion_error_codes_test.masm"),
+    )
+    .expect("read assertion_error_codes_test.masm");
+    let fixture_assert = "    assertz.err=\"err=42\"";
+    assert!(base.contains(fixture_assert), "fixture's failing assertion");
+    for (form, code) in [
+        ("push.0\n    assert.err=\"err=42\"", "err=42"),
+        ("assertz.err=\"err=7\"", "err=7"),
+        ("push.2\n    assert_eq.err=\"err=99\"", "err=99"),
+    ] {
+        let source = base.replace(fixture_assert, &format!("    {form}"));
+        let Some(doc) = record_source_and_dump(
+            "test_assertion_error_codes_test_codes_preserved",
+            "assertion_error_codes_test.masm",
+            &source,
+        ) else {
+            return;
+        };
+        let errors: Vec<&serde_json::Value> = doc["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "io")
+            .collect();
+        assert_eq!(errors.len(), 1, "{code}: one io event; got {errors:?}");
+        assert_eq!(errors[0]["io_kind"], "Error", "{code}: {:?}", errors[0]);
+        let text = errors[0]["text"].as_str().expect("payload text");
+        assert!(
+            text.ends_with(&format!("error message: {code}")),
+            "{code}: the payload must carry the assertion's annotation; got `{text}`"
+        );
+    }
+}
+
+// ---- mast_inlining_test.masm ---------------------------------------------
+
+/// Every procedure of the `exec` chain is in the function table and is
+/// entered in source nesting order, starting from `#main`.
+#[test]
+#[ignore = "RECORDER BUG: the program entry `#main` is in the function table but never entered when its first asmop is inside the exec chain"]
+fn test_mast_inlining_test_full_chain_recorded() {
+    let Some((doc, _)) = record_and_dump_full(
+        "test_mast_inlining_test_full_chain_recorded",
+        "mast_inlining_test.masm",
+    ) else {
+        return;
+    };
+    let chain = [
+        "#exec::#main",
+        "#exec::wrapper",
+        "#exec::three",
+        "#exec::two",
+        "#exec::one",
+        "#exec::leaf",
+    ];
+    let functions = function_table(&doc);
+    for f in chain {
+        assert!(
+            functions.iter().any(|g| g == f),
+            "{f} in functions {functions:?}"
+        );
+    }
+    let entries: Vec<&serde_json::Value> = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" && e["function"] != "<toplevel>")
+        .collect();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["function"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        chain.to_vec(),
+        "call_entry sequence follows the source nesting"
+    );
+    for pair in entries.windows(2) {
+        assert_eq!(
+            pair[1]["parent_call_key"], pair[0]["call_key"],
+            "{} must be entered from {}",
+            pair[1]["function"], pair[0]["function"]
+        );
+    }
+}
