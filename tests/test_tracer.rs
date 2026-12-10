@@ -7739,8 +7739,9 @@ fn test_advice_tape_test_advice_read_event_class() {
         "every advice read is a Read event: {reads:?}"
     );
     // The tape is 10, 20, ..., 120: adv_push.1, adv_push.1, adv_push.4,
-    // adv_loadw read from offsets 0, 1, 2 and 6; the final adv_push.2
-    // reads the two felts the map lookup pushed, at offset 10.
+    // adv_loadw read after 0, 1, 2 and 6 consumed felts; the final
+    // adv_push.2 reads the two felts the map lookup pushed on top, after
+    // 10 consumed felts (the offset counts consumption, not pushes).
     let values = [
         "[10]",
         "[20]",
@@ -7753,7 +7754,7 @@ fn test_advice_tape_test_advice_read_event_class() {
         assert!(text.ends_with(&format!("values={value}")), "{text}");
         assert!(
             text.contains(&format!("offset={offset} ")),
-            "advice read must record its tape offset {offset}: {text}"
+            "advice read must record the {offset} felts consumed before it: {text}"
         );
     }
     let lookups: Vec<&serde_json::Value> = doc["events"]
@@ -7945,5 +7946,124 @@ fn test_multi_cycle_push_after_inserted_cycles_samples_after_state() {
         "{} of 152 positions sampled the push before it finished:\n{}",
         wrong.len(),
         wrong.join("\n")
+    );
+}
+
+/// The `io` texts the recorder emitted under `metadata`, in order.
+fn io_texts(doc: &serde_json::Value, metadata: &str) -> Vec<String> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "io" && e["metadata"] == metadata)
+        .map(|e| {
+            assert_eq!(e["io_kind"], "Read", "{metadata} is a Read event: {e}");
+            e["text"].as_str().expect("io text").to_string()
+        })
+        .collect()
+}
+
+/// `adv_pipe` pops two words from the advice stack, so it is an advice
+/// read of its own, and the `offset` of every later read -- the number
+/// of felts the program consumed from the advice stack before it --
+/// counts its eight felts.
+#[test]
+fn test_advice_pipe_is_recorded_and_counted_in_offsets() {
+    let source = "# advice_stack: 1, 2, 3, 4, 5, 6, 7, 8, 9\n\
+                  begin\n    \
+                  push.0 padw padw\n    \
+                  adv_pipe\n    \
+                  adv_push.1\n    \
+                  dropw dropw dropw drop drop\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_advice_pipe_is_recorded_and_counted_in_offsets",
+        "advice_pipe.masm",
+        source,
+    ) else {
+        return;
+    };
+    let reads = io_texts(&doc, "advice_read");
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(
+        reads[0].starts_with("advice_read offset=0 kind=adv_pipe count=8 values=["),
+        "{}",
+        reads[0]
+    );
+    let mut piped: Vec<i64> = reads[0]
+        .rsplit_once("values=[")
+        .and_then(|(_, v)| v.strip_suffix(']'))
+        .expect("values list")
+        .split(", ")
+        .map(|v| v.parse().expect("felt"))
+        .collect();
+    piped.sort();
+    assert_eq!(piped, (1..=8).collect::<Vec<i64>>(), "{}", reads[0]);
+    assert_eq!(
+        reads[1], "advice_read offset=8 kind=adv_push count=1 values=[9]",
+        "the read after adv_pipe starts after its eight felts"
+    );
+}
+
+/// A key declared twice reaches the advice provider once, with the later
+/// entry; the lookup event reports that entry, the one the program then
+/// reads back.
+#[test]
+fn test_advice_lookup_reports_the_entry_the_provider_holds() {
+    let source = "# advice_map: 1 2 3 4 ; 7 8\n\
+                  # advice_map: 1 2 3 4 ; 500 600\n\
+                  begin\n    \
+                  push.1 push.2 push.3 push.4\n    \
+                  adv.push_mapval\n    \
+                  dropw\n    \
+                  adv_push.2\n    \
+                  drop drop\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_advice_lookup_reports_the_entry_the_provider_holds",
+        "advice_dup_key.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        io_texts(&doc, "advice_lookup"),
+        ["advice_lookup key=[4, 3, 2, 1] count=2 values=[500, 600]"]
+    );
+    assert_eq!(
+        io_texts(&doc, "advice_read"),
+        ["advice_read offset=0 kind=adv_push count=2 values=[600, 500]"]
+    );
+}
+
+/// A lookup of an entry the program put into the advice map at run time
+/// (`adv.insert_mem`) succeeds in the VM, so it is recorded too, with its
+/// key; the entry's values are not declared, so the event says so rather
+/// than reporting none.
+#[test]
+fn test_advice_lookup_of_runtime_entry_is_recorded() {
+    let source = "begin\n    \
+                  push.5.6.7.8 mem_storew.0 dropw\n    \
+                  push.4 push.0 push.11.12.13.14\n    \
+                  adv.insert_mem\n    \
+                  adv.push_mapval\n    \
+                  dropw drop drop\n    \
+                  adv_push.4\n    \
+                  dropw\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_advice_lookup_of_runtime_entry_is_recorded",
+        "advice_runtime_key.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        io_texts(&doc, "advice_lookup"),
+        ["advice_lookup key=[14, 13, 12, 11] values=unknown"]
+    );
+    assert_eq!(
+        io_texts(&doc, "advice_read"),
+        ["advice_read offset=0 kind=adv_push count=4 values=[8, 7, 6, 5]"]
     );
 }

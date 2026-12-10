@@ -23,7 +23,7 @@
 #   * `adv_loadw` lifts the next 4-felt word from the advice
 #     stack into the operand-stack top word.
 #
-# Layout: the procedure `tape_reader.0` consumes 8 felts from
+# Layout: the procedure `tape_reader.0` consumes 6 felts from
 # the advice tape -- two `adv_push.1` and one `adv_push.4` --
 # leaving 6 felts on the operand stack.  Then `loadw_op.0` clears
 # the top word with `padw` (so adv_loadw has a destination word
@@ -31,9 +31,9 @@
 # leaving 4 more felts on the stack.
 #
 # advice_stack: 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120
-#   - The first 8 felts (10..80) feed the three adv_push ops in
-#     `tape_reader`.  The next 4 (90..120) feed `adv_loadw` in
-#     `loadw_op`.
+#   - The first 6 felts (10..60) feed the three adv_push ops in
+#     `tape_reader`.  The next 4 (70..100) feed `adv_loadw` in
+#     `loadw_op`; 110 and 120 stay on the advice stack.
 
 proc.tape_reader.0
     adv_push.1
