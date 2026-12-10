@@ -16,6 +16,8 @@ proc.word_local.4
     dropw
     padw
     loc_loadw.0
+    push.77 loc_store.1     # single-felt store: slot 1 becomes 77
+    loc_load.1              # single-felt load of slot 1
 end
 
 begin
@@ -24,6 +26,6 @@ begin
     # for the leaf -- the static chain length is only 2).
     push.0
     exec.word_local
-    drop
+    drop drop
     dropw
 end

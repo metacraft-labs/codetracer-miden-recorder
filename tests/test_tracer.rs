@@ -2636,7 +2636,7 @@ fn test_proc_call_syscall_test_via_ct_print_full() {
 // ---------------------------------------------------------------------------
 
 /// Records `memory_word_ops_test.masm` and pins:
-///   * Function table: word_writer + word_reader + #main.
+///   * Function table: word_writer + word_reader + low_reader + #main.
 ///   * The `mem_loadw` step at line 39 emits a typed
 ///     `ValueRecord::Sequence` named `word` whose decoded
 ///     elements are `[4, 3, 2, 1]` (the reverse of the original
@@ -2667,6 +2667,7 @@ fn test_memory_word_ops_test_via_ct_print_full() {
         sorted_functions,
         vec![
             "#exec::#main",
+            "#exec::low_reader",
             "#exec::word_reader",
             "#exec::word_writer",
             "<toplevel>"
@@ -2675,7 +2676,7 @@ fn test_memory_word_ops_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2691,7 +2692,17 @@ fn test_memory_word_ops_test_via_ct_print_full() {
             "#exec::#main".to_string(),
             "#exec::word_writer".to_string(),
             "#exec::word_reader".to_string(),
+            "#exec::low_reader".to_string(),
         ],
+    );
+
+    // ----- The single felt at line 46 (mem_load) -----------------------
+    // `mem_load` at address 200 reads the Word's element 0, the felt
+    // pushed first, as a scalar felt: [1] on top of the loaded Word.
+    assert_eq!(
+        unique_step_top4(&doc, "#exec::low_reader", 46),
+        [1, 4, 3, 2],
+        "mem_load reads the low felt of the stored Word"
     );
 
     // ----- The `word` Sequence value at line 39 (mem_loadw) ----------
@@ -7316,7 +7327,8 @@ fn test_boolean_predicates_test_bool_value_record() {
 // ---- memory_word_ops_test.masm -------------------------------------------
 
 /// Word-wide memory accesses are recorded as one Word value, both for
-/// the read (`mem_loadw`) and for the write (`mem_storew`).
+/// the read (`mem_loadw`) and for the write (`mem_storew`), while a
+/// single-felt `mem_load` stays a scalar felt.
 #[test]
 fn test_memory_word_ops_test_word_value_record() {
     let Some((doc, _)) = record_and_dump_full(
@@ -7353,12 +7365,26 @@ fn test_memory_word_ops_test_word_value_record() {
         Some(vec![4, 3, 2, 1]),
         "mem_storew must record the stored Word, not four separate felts"
     );
+    // `mem_load` at address 200 (line 46) reads the Word's element 0,
+    // the felt pushed first, as a scalar felt: an Int on top, no Word.
+    let low = the_step(&doc, "#exec::low_reader", 46);
+    let top = *var_samples(low, "stack[0]").last().expect("stack[0]");
+    assert_eq!(
+        top["kind"].as_str(),
+        Some("Int"),
+        "low felt is an Int: {top}"
+    );
+    assert_eq!(top["i"].as_i64(), Some(1), "low felt of the stored Word");
+    assert!(
+        var_samples(low, "word").is_empty(),
+        "mem_load records no Word: {low}"
+    );
 }
 
 // ---- local_word_ops_test.masm --------------------------------------------
 
-/// Word-wide local accesses name each local slot they touch:
-/// `loc_storew.0` writes `local[0]` through `local[3]`.
+/// Local accesses name each local slot they touch: `loc_storew.0`
+/// writes `local[0]` through `local[3]`, `loc_store.1` only `local[1]`.
 #[test]
 fn test_local_word_ops_test_slot_indexed_metadata() {
     let Some((doc, _)) = record_and_dump_full(
@@ -7367,10 +7393,11 @@ fn test_local_word_ops_test_slot_indexed_metadata() {
     ) else {
         return;
     };
-    // `push.10 push.20 push.30 push.40` then `loc_storew.0` (line 15).
+    // `push.10 push.20 push.30 push.40` then `loc_storew.0` (line 15);
+    // lines 15 to 18 run before the single-felt store on line 19.
     let after_store: Vec<&serde_json::Value> = steps_in(&doc, "#exec::word_local")
         .into_iter()
-        .filter(|s| s["line"].as_i64().is_some_and(|l| l >= 15))
+        .filter(|s| s["line"].as_i64().is_some_and(|l| (15..=18).contains(&l)))
         .collect();
     assert!(
         !after_store.is_empty(),
@@ -7392,6 +7419,27 @@ fn test_local_word_ops_test_slot_indexed_metadata() {
         written,
         vec![10, 20, 30, 40],
         "the four stored felts, one per slot"
+    );
+    // The single-felt `loc_store.1` (line 19) overwrites slot 1 only, and
+    // `loc_load.1` (line 20) reads 77 back.
+    let store1 = the_step(&doc, "#exec::word_local", 19);
+    let slots_after: Vec<i64> = (0..4)
+        .map(|slot| {
+            var_samples(store1, &format!("local[{slot}]"))
+                .last()
+                .and_then(|v| v["i"].as_i64())
+                .unwrap_or_else(|| panic!("local[{slot}] at loc_store.1"))
+        })
+        .collect();
+    assert_eq!(
+        slots_after,
+        vec![10, 77, 30, 40],
+        "loc_store.1 writes slot 1"
+    );
+    assert_eq!(
+        final_top4(the_step(&doc, "#exec::word_local", 20))[0],
+        77,
+        "loc_load.1 reads slot 1"
     );
 }
 
