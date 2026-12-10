@@ -1432,13 +1432,10 @@ fn test_control_flow_repeat_emits_step_per_iteration() {
 // ---------------------------------------------------------------------------
 
 /// Records `nested_calls_test.masm`.  The source defines a 4-deep
-/// chain `compute → outer → middle → inner` returning 113.  RECORDER
-/// BUG: only `middle`, `outer`, `#main` are registered as functions
-/// and there are only 3 call_entry events — the recorder collapses
-/// adjacent calls into the same context_name when the asmop's
-/// context_name happens to equal the parent's.  The
-/// spec-compliant 4-deep nesting is captured by the
-/// `#[ignore]`d sibling test.
+/// chain `compute → outer → middle → inner` returning 113.  The
+/// assembler inlines every `exec`, so the first asmop already runs in
+/// `inner`; the recorder's `chain_from_main` pre-pass enters `#main`
+/// and every inlined caller, and the trace pins that full chain.
 #[test]
 fn test_nested_calls_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1485,16 +1482,16 @@ fn test_nested_calls_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(5), "steps; counts={counts}");
-    // 4 calls = compute + outer + middle + inner — every level of the
-    // 4-deep chain (the assembler inlines the wrappers but the
-    // recorder's static-source pre-pass synthesises a `register_call`
-    // for each ancestor of the first observed context, see
-    // `MidenTracer::process_vm_states`'s `chain_from_main` block).
-    // `#main` is NOT a call_entry: it surfaces only for the cleanup
-    // `drop` and the special drain branch closes the inlined chain
-    // back to toplevel without emitting a `register_call(#main)`.
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    // 5 program calls = #main + compute + outer + middle + inner — every
+    // level of the 4-deep chain plus the entry procedure (the assembler
+    // inlines the wrappers, so the recorder's static-source pre-pass
+    // synthesises a `register_call` for each ancestor of the first observed
+    // context, `#main` included; see `MidenTracer::process_vm_states`'s
+    // `chain_from_main` block).  `#main` is entered once, before `compute`,
+    // and control returning to it for the cleanup `drop` closes `outer` and
+    // the inlined `compute` instead of opening a second `#main` frame.
+    // Plus the `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1502,29 +1499,25 @@ fn test_nested_calls_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 5 step + 5 call_entry + 5 call_exit = 15.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 15, "events.len()");
+    // 5 step + 6 call_entry + 6 call_exit = 17.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 17, "events.len()");
 
     // Both call_entry and call_exit appear in entry-key order
     // (outermost first) after upstream codetracer-trace-format-nim
     // eec665b ("CTFS-M-CallKeyOrder: allocate call_key at call entry").
     // The recorder's chain-synthesis pre-pass (see
     // `MidenTracer::process_vm_states`'s `chain_from_main` branch)
-    // registers `compute`, `outer`, `middle`, `inner` in that order at
-    // step 0 BEFORE the first emitted step, so the writer assigns
-    // call_keys 0..3 to that sequence.  Every frame stays open until
-    // the end-of-trace drain (#main never re-surfaces here because the
-    // synthesised-chain branch closes the inlined chain back to
-    // toplevel without reopening #main), so all four exit_steps land
-    // on the final step and ct-print emits both entries and exits in
-    // call_key (entry) order: compute → outer → middle → inner.
+    // registers `#main`, `compute`, `outer`, `middle`, `inner` in that
+    // order BEFORE the first program step, so the writer assigns them
+    // consecutive call_keys after `<toplevel>`.
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
             // The `<toplevel>` root frame `start` opens is entered before
             // the program runs — see the note above.
             "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
             "#exec::compute".to_string(),
             "#exec::outer".to_string(),
             "#exec::middle".to_string(),
@@ -1536,15 +1529,13 @@ fn test_nested_calls_test_via_ct_print_full() {
     // walks step-by-step and at each step emits the call_exits whose
     // `exit_step` matches, LIFO-sorted `(exit_step ASC, call_key DESC)`
     // per 2cd1a10 ("LIFO ordering for same-step call_exit events").
-    // Here the natural-return branch closes `inner` at its step and
-    // `middle` at the next, then the synthesised-chain-end branch
-    // (transition to #main at the final `drop`) calls `register_return`
-    // twice in quick succession — so `outer` (key 1) and `compute`
-    // (key 0) BOTH share the same final `exit_step`.  The LIFO tie-break
-    // (call_key DESC) now emits `outer` before `compute`.  Net order is
-    // `[inner, middle, outer, compute]` — the exact reverse of the entry
-    // order, i.e. true LIFO.  See `MidenTracer::process_vm_states`'s
-    // synthesised_chain_leaf branch (src/tracer.rs ~line 587).
+    // Here the return path closes `inner` at its step and `middle` at
+    // the next; when control comes back to `#main` for the final `drop`
+    // it unwinds the caller stack down to `#main`, closing `outer` and
+    // the inlined `compute` (whose own exit never surfaces) at the same
+    // `exit_step`.  The LIFO tie-break (call_key DESC) emits `outer`
+    // before `compute`; `#main` closes at the end-of-trace drain.  Net
+    // order is the exact reverse of the entry order, i.e. true LIFO.
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
@@ -1552,6 +1543,7 @@ fn test_nested_calls_test_via_ct_print_full() {
             "#exec::middle".to_string(),
             "#exec::outer".to_string(),
             "#exec::compute".to_string(),
+            "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
@@ -1605,12 +1597,12 @@ fn test_nested_calls_full_chain_registered() {
             "expected function `{want}` in registered table; got {functions:?}"
         );
     }
-    // 4 program calls (compute → outer → middle → inner) + the
+    // 5 program calls (#main → compute → outer → middle → inner) + the
     // `<toplevel>` root frame.
     assert_eq!(
         observed_call_sequence(&doc).len(),
-        5,
-        "expected 5 call_entry events: <toplevel> + compute → outer → middle → inner"
+        6,
+        "expected 6 call_entry events: <toplevel> + #main → compute → outer → middle → inner"
     );
 }
 
@@ -1659,8 +1651,12 @@ fn test_memory_ops_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
+    // 3 program calls: #main, then its two callees mem_writer and
+    // mem_reader.  The first asmop runs inside `mem_writer` (the assembler
+    // inlined `#main`'s `exec`), so the recorder's `chain_from_main`
+    // pre-pass enters `#main` first and `mem_writer` under it.
+    // Plus the `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1668,32 +1664,49 @@ fn test_memory_ops_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 13 step + 3 call_entry + 3 call_exit = 19.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 19, "events.len()");
+    // 13 step + 4 call_entry + 4 call_exit = 21.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 21, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
         // `<toplevel>` is the root frame `start` opens, entered first — see the note above.
         vec![
             "<toplevel>".to_string(),
-            "#exec::mem_reader".to_string(),
             "#exec::#main".to_string(),
+            "#exec::mem_writer".to_string(),
+            "#exec::mem_reader".to_string(),
         ],
     );
-    // call_exit ordering is LIFO after upstream codetracer-trace-format-nim
-    // 2cd1a10 ("LIFO ordering for same-step call_exit events"): both
-    // exits drain at the same final `exit_step`, so ct-print's
-    // `(exit_step ASC, call_key DESC)` tie-break emits the higher
-    // call_key first.  In this recorder's call tree `#main` carries the
-    // higher key (1) as the inner frame of the `mem_reader` root
-    // (see `observed_call_sequence` above), so it exits before
-    // `mem_reader` (key 0).
+    // Both procedures are callees of `#main` (depth 1), so both sit at depth 2.
+    let entry_depths: Vec<(String, i64)> = events
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .map(|e| {
+            (
+                e["function"].as_str().unwrap_or_default().to_string(),
+                e["depth"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entry_depths,
+        vec![
+            ("<toplevel>".to_string(), 0),
+            ("#exec::#main".to_string(), 1),
+            ("#exec::mem_writer".to_string(), 2),
+            ("#exec::mem_reader".to_string(), 2),
+        ],
+    );
+    // `mem_writer` returns when control moves on to its sibling
+    // `mem_reader`, `mem_reader` when control comes back to `#main`, and
+    // `#main` then `<toplevel>` close at the end-of-trace drain.
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
-            "#exec::#main".to_string(),
+            "#exec::mem_writer".to_string(),
             "#exec::mem_reader".to_string(),
+            "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
@@ -1826,8 +1839,11 @@ fn test_assertions_pass_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(6), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
+    // `#main` and its callee `checks` (entered through the recorder's
+    // `chain_from_main` pre-pass, because the assembler inlined the `exec`
+    // and the first asmop already runs inside `checks`), plus the
+    // `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -1835,9 +1851,25 @@ fn test_assertions_pass_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 6 step + 2 call_entry + 2 call_exit = 10.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 10, "events.len()");
+    // 6 step + 3 call_entry + 3 call_exit = 12.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 12, "events.len()");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::checks".to_string(),
+        ],
+    );
+    assert_eq!(
+        observed_exit_sequence(&doc),
+        vec![
+            "#exec::checks".to_string(),
+            "#exec::#main".to_string(),
+            "<toplevel>".to_string(),
+        ],
+    );
 
     // ----- The 999 marker must appear as stack[0] in the post-asserts step
     // After all three assertions and `push.999`, the next snapshotted
@@ -1898,8 +1930,10 @@ fn test_assertions_pass_checks_registered() {
 ///   Cardano / Fuel / PolkaVM).
 /// * Emit exactly one `Error` event with the literal "assertion
 ///   failed" payload.
-/// * Emit no `call_entry` events (the recorder doesn't have time to
-///   observe a context_name transition before the VM aborts).
+/// * Enter `#main` and `boom` (the first asmop already runs inside
+///   `boom`, so the recorder's `chain_from_main` pre-pass enters its
+///   inlined caller `#main` first) and close both when the trace is
+///   finalised after the abort.
 #[test]
 fn test_assertion_fail_test_via_ct_print_full() {
     let Some((doc, source_path)) = record_and_dump_full(
@@ -1913,13 +1947,12 @@ fn test_assertion_fail_test_via_ct_print_full() {
     assert_step_indices_monotonic(&doc);
     assert_all_values_are_int(&doc);
 
-    // The recorder registers every procedure whose `context_name`
-    // surfaces during execution.  `boom` is the first (and only)
-    // context observed before the deliberate `assert` aborts the VM
-    // mid-procedure, so it appears in the function table.  `#main` is
-    // *not* registered because the failing `assert` aborts before
-    // control ever returns to it — same convention as Cairo's
-    // CairoPanic recording (partial trace stops at the panic frame).
+    // `boom` is the first context observed before the deliberate
+    // `assert` aborts the VM mid-procedure.  The assembler inlined
+    // `#main`'s `exec.boom`, so the recorder's `chain_from_main`
+    // pre-pass registers `#main` as `boom`'s caller (after `boom`
+    // itself, whose id is allocated first).  The partial trace stops at
+    // the failing frame, as Cairo's CairoPanic recording does.
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
@@ -1931,15 +1964,15 @@ fn test_assertion_fail_test_via_ct_print_full() {
         // This table is compared in writer-assignment order, so the
         // `<toplevel>` root frame `start` opens comes first — see the
         // note above.
-        vec!["<toplevel>", "#exec::boom"],
+        vec!["<toplevel>", "#exec::boom", "#exec::#main"],
         "failing assert should still register the calling procedure; \
          got {functions:?}"
     );
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(2), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(1), "calls; counts={counts}");
+    // `#main`, `boom` and the `<toplevel>` root frame `start` opens.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(1),
@@ -1947,9 +1980,23 @@ fn test_assertion_fail_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 2 step + 1 call + 1 exit + 1 io = 5 events.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 5, "events.len()");
+    // 2 step + 3 call_entry + 3 call_exit + 1 io = 9 events.
+    assert_eq!(events.len(), 9, "events.len()");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::boom".to_string(),
+        ],
+    );
+    // The failing step is `boom`'s, not `<toplevel>`'s.
+    let failing_step = events
+        .iter()
+        .find(|e| e["kind"] == "step" && e["line"].as_i64() == Some(11))
+        .expect("expected the step of the failing `assert` at line 11");
+    assert_eq!(failing_step["function"].as_str(), Some("#exec::boom"));
+    assert_eq!(failing_step["depth"].as_i64(), Some(2));
 
     // ----- The single io_event must be an `Error` carrying the
     // canonical "assertion failed" payload from the Miden VM.
@@ -2063,8 +2110,10 @@ fn test_stack_manip_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
+    // `#main` and its callee `shuffle` (entered through the recorder's
+    // `chain_from_main` pre-pass: the first asmop already runs inside the
+    // inlined `shuffle`), plus the `<toplevel>` root frame `start` opens.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2072,9 +2121,17 @@ fn test_stack_manip_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 13 step + 2 call_entry + 2 call_exit = 17.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 17, "events.len()");
+    // 13 step + 3 call_entry + 3 call_exit = 19.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 19, "events.len()");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::shuffle".to_string(),
+        ],
+    );
 
     // ----- Initial 4-deep build: stack[0..4] = [4,3,2,1] at line 10 ---
     // After `push.1 push.2 push.3 push.4` the recorder snapshots the
@@ -2115,10 +2172,9 @@ fn test_stack_manip_test_via_ct_print_full() {
     // `stack[0] == 777` at the line-32 step.
     //
     // NOTE: 777 does NOT resurface in `#main`.  `shuffle` is the first
-    // observed context, so — per the module-level RECORDER BUG note —
-    // the recorder registers it in the function table but never emits a
-    // `call_entry`/step-attribution for it; its steps decode with a
-    // null `function`.  `#main` is only observed at the trailing `drop`
+    // observed context, so the recorder enters `#main` and `shuffle`
+    // through its `chain_from_main` pre-pass and attributes the push.777
+    // step to `shuffle`.  `#main` is only observed at the trailing `drop`
     // (line 37), by which cycle 777 has already been dropped
     // (`stack[0] == 0`).  Miden leaves the callee result on the shared
     // operand stack, but the recorder synthesises no return-boundary
@@ -2179,8 +2235,8 @@ fn test_stack_manip_shuffle_registered() {
 
 /// Records `mast_inlining_test.masm` and pins the recorder's
 /// observed shape: 6 functions registered (5 user procs + #main),
-/// 5 call_entry events for `leaf -> one -> two -> three ->
-/// wrapper`, and the leaf-most propagation `1+2+3=6`,
+/// 6 program call_entry events for `#main -> wrapper -> three -> two
+/// -> one -> leaf`, and the leaf-most propagation `1+2+3=6`,
 /// `6+10=16`, `16+100=116`, `116+1000=1116`, `1116+11=1127`.
 ///
 /// This is the close-out test for the static-decl pre-pass added
@@ -2225,8 +2281,9 @@ fn test_mast_inlining_test_via_ct_print_full() {
 
     let counts = &doc["counts"];
     assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
+    // `#main` + the five inlined procedures, plus the `<toplevel>` root
+    // frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2234,25 +2291,24 @@ fn test_mast_inlining_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 7 step + 6 call_entry + 6 call_exit = 19.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 19, "events.len()");
+    // 7 step + 7 call_entry + 7 call_exit = 21.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 21, "events.len()");
 
     // Both call_entry and call_exit appear in entry-key order
     // (outermost first) after upstream codetracer-trace-format-nim
     // eec665b ("CTFS-M-CallKeyOrder: allocate call_key at call entry").
-    // The chain-synthesis pre-pass registers `wrapper`, `three`,
-    // `two`, `one`, `leaf` (in that source-walk order) before the
-    // first step, so the writer assigns call_keys 0..4 to the
-    // outermost→innermost sequence.  All five frames stay open until
-    // the end-of-trace drain, share the same exit_step, and ct-print
-    // emits both entries and exits in call_key (entry) order.
+    // The chain-synthesis pre-pass registers `#main`, `wrapper`,
+    // `three`, `two`, `one`, `leaf` (in that source-walk order) before
+    // the first program step, so the writer assigns consecutive
+    // call_keys to the outermost→innermost sequence.
     assert_eq!(
         observed_call_sequence(&doc),
         vec![
             // The `<toplevel>` root frame `start` opens is entered before
             // the program runs — see the note above.
             "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
             "#exec::wrapper".to_string(),
             "#exec::three".to_string(),
             "#exec::two".to_string(),
@@ -2262,11 +2318,11 @@ fn test_mast_inlining_test_via_ct_print_full() {
     );
     // Exit sequence under eec665b: each natural return fires at a
     // distinct step (leaf returns at step 0, one at step 1, two at
-    // step 2, three at step 3, wrapper at step 4 via the synthesised-
-    // chain-end transition to #main).  Because every exit_step is
-    // unique here, the per-step emission yields strict LIFO order
-    // (innermost first) WITHOUT the entry-key tie-breaking that
-    // applies in `test_nested_calls_test_via_ct_print_full`.
+    // step 2, three at step 3, wrapper at step 4 when control returns
+    // to `#main`, and `#main` at the end-of-trace drain).  Because every
+    // exit_step is unique here, the per-step emission yields strict
+    // LIFO order (innermost first) WITHOUT the entry-key tie-breaking
+    // that applies in `test_nested_calls_test_via_ct_print_full`.
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
@@ -2275,6 +2331,7 @@ fn test_mast_inlining_test_via_ct_print_full() {
             "#exec::two".to_string(),
             "#exec::three".to_string(),
             "#exec::wrapper".to_string(),
+            "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
@@ -2837,9 +2894,10 @@ fn test_assertion_error_codes_test_via_ct_print_full() {
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
 
-    // The function table contains only `boom` because the
-    // failing assertz aborts before control returns to #main
-    // (same convention as `assertion_fail_test.masm`).
+    // The failing assertz aborts inside `boom` before control returns
+    // to `#main`; the recorder's `chain_from_main` pre-pass still enters
+    // `boom`'s inlined caller `#main` (same shape as
+    // `assertion_fail_test.masm`).
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
@@ -2851,13 +2909,21 @@ fn test_assertion_error_codes_test_via_ct_print_full() {
         // This table is compared in writer-assignment order, so the
         // `<toplevel>` root frame `start` opens comes first — see the
         // note above.
-        vec!["<toplevel>", "#exec::boom"],
-        "failing assertz aborts before #main is observed",
+        vec!["<toplevel>", "#exec::boom", "#exec::#main"],
+        "failing assertz still registers `boom` and its caller `#main`",
     );
 
     let counts = &doc["counts"];
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(1), "calls; counts={counts}");
+    // `#main`, `boom` and the `<toplevel>` root frame `start` opens.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "#exec::#main".to_string(),
+            "#exec::boom".to_string(),
+        ],
+    );
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(1),
@@ -5010,6 +5076,10 @@ fn test_falcon_signature_test_via_ct_print_full() {
     assert_eq!(
         sorted_functions,
         vec![
+            // The program entry: the first asmop runs inside the inlined
+            // `move_sig_from_map_to_adv_stack`, so the recorder's
+            // `chain_from_main` pre-pass enters `#main` as its caller.
+            "#exec::#main",
             "<toplevel>", // root frame opened by `start`
             "std::crypto::dsa::rpo_falcon512::compute_s1_norm_sq",
             "std::crypto::dsa::rpo_falcon512::compute_s2_norm_sq",
@@ -5043,26 +5113,18 @@ fn test_falcon_signature_test_via_ct_print_full() {
                 && e["function"].as_str() == Some("std::crypto::dsa::rpo_falcon512::verify")
         })
         .collect();
-    // The recorder emits two call_entry events for the verify
-    // procedure: one when execution first enters the verify
-    // body's prologue (the asmop boundary at the leading
-    // `locaddr.0`) and one when execution returns to verify
-    // from a deeper-call helper that the recorder's static
-    // call-graph could not chain back to verify (the
-    // `rpo_falcon512` module's helpers are inlined by the
-    // assembler, so the runtime context transitions look like
-    // sibling-after-return rather than nested-call patterns).
-    // Pin the exact count so a future call-detection refactor
-    // that collapses these to one (or splits to three) breaks
-    // this test loudly.
+    // The fixture executes `exec.rpo_falcon512::verify` once, so the
+    // procedure is entered exactly once, as a callee of `#main` (depth 2)
+    // and a sibling of `move_sig_from_map_to_adv_stack`.  When control
+    // returns to `verify` from its helpers the recorder unwinds to the
+    // `verify` frame already on its caller stack instead of re-entering
+    // it (it used to emit a second call_entry there).
     assert_eq!(
         verify_entries.len(),
-        2,
-        "exactly two call_entry events target the rpo_falcon512::verify procedure \
-         (the recorder's call-detection re-enters verify after each helper sibling \
-         transition; this is a quirk of the assembler-inlined stdlib helpers and \
-         is documented inline)",
+        1,
+        "exactly one call_entry targets the rpo_falcon512::verify procedure",
     );
+    assert_eq!(verify_entries[0]["depth"].as_i64(), Some(2));
     let verify_exits: Vec<&serde_json::Value> = doc["events"]
         .as_array()
         .expect("events array")
@@ -5074,8 +5136,8 @@ fn test_falcon_signature_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         verify_exits.len(),
-        2,
-        "two call_exit events close each verify call_entry (LIFO-paired)",
+        1,
+        "one call_exit closes the verify call_entry",
     );
 
     // ----- Parser unit tests: operand_stack + advice_map roundtrip ---
@@ -7308,7 +7370,6 @@ fn test_assertion_error_codes_test_codes_preserved() {
 /// Every procedure of the `exec` chain is in the function table and is
 /// entered in source nesting order, starting from `#main`.
 #[test]
-#[ignore = "RECORDER BUG: the program entry `#main` is in the function table but never entered when its first asmop is inside the exec chain"]
 fn test_mast_inlining_test_full_chain_recorded() {
     let Some((doc, _)) = record_and_dump_full(
         "test_mast_inlining_test_full_chain_recorded",

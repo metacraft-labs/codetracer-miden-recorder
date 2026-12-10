@@ -804,9 +804,16 @@ impl MidenTracer {
                         TraceWriter::register_call(self.writer.as_writer_mut(), new_fn_id, vec![]);
                         synthesised_main_call = true;
                     } else if let Some(chain) = chain_from_main(&parent_map, bare)
-                        && chain.len() > 2
+                        && chain.len() >= 2
                     {
-                        for ancestor in &chain[1..chain.len() - 1] {
+                        // The first asmop ran inside a procedure the
+                        // program reaches through a statically unique
+                        // `exec` chain from `#main` (the assembler inlined
+                        // the callers, so they never surface on their
+                        // own).  Enter every frame of the chain, `#main`
+                        // included, and keep them on the caller stack so
+                        // each closes when control comes back to it.
+                        for ancestor in &chain[..chain.len() - 1] {
                             let prefixed = format!("#exec::{}", ancestor);
                             let fid = function_ids.get(&prefixed).copied().unwrap_or_else(|| {
                                 let f = TraceWriter::ensure_function_id(
@@ -826,8 +833,12 @@ impl MidenTracer {
                     }
                 }
                 if let Some(ref prev_ctx) = prev_context_name {
-                    if context_stack.last().map(|s| s.as_str()) == Some(&context_name) {
-                        context_stack.pop();
+                    if context_stack.iter().any(|c| c == &context_name) {
+                        // Control came back to a frame on the caller stack.  Usually it is the
+                        // direct caller, but when that caller was inlined and ended with the
+                        // callee (`compute` in `proc.compute exec.outer end`) its own exit never
+                        // surfaces, so close every frame above the one control returned to.  Each
+                        // closed frame returns the value its callee left on top of the stack.
                         let ret_val = match last_stack_top {
                             Some(i) => ValueRecord::Int {
                                 i,
@@ -835,16 +846,15 @@ impl MidenTracer {
                             },
                             None => NONE_VALUE,
                         };
-                        TraceWriter::register_return(self.writer.as_writer_mut(), ret_val);
-                    } else if synthesised_chain_leaf
-                        && bare_proc_name(&context_name) == "#main"
-                        && !context_stack.iter().any(|c| bare_proc_name(c) == "#main")
-                    {
-                        while context_stack.pop().is_some() {
-                            TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
+                        while let Some(caller) = context_stack.pop() {
+                            TraceWriter::register_return(
+                                self.writer.as_writer_mut(),
+                                ret_val.clone(),
+                            );
+                            if caller == context_name {
+                                break;
+                            }
                         }
-                        TraceWriter::register_return(self.writer.as_writer_mut(), NONE_VALUE);
-                        synthesised_chain_leaf = false;
                     } else {
                         let caller_invokes_both = context_stack
                             .last()
