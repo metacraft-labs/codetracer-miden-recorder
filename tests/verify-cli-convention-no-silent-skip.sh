@@ -29,11 +29,20 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # script stays focused on verification results.
 ( cd "${REPO_ROOT}" && cargo build --locked --quiet )
 
-BIN="${REPO_ROOT}/target/debug/codetracer-miden-recorder"
-if [[ ! -x "${BIN}" ]]; then
-  echo "ERROR: recorder binary not found at ${BIN}" >&2
-  exit 1
-fi
+# Run the recorder through Cargo rather than from a hard-coded
+# `target/debug/` path. Cargo writes to whatever target directory its
+# configuration selects — `CARGO_TARGET_DIR`, `build.target-dir` in a
+# `.cargo/config.toml`, or `--target-dir` — and some CI hosts point
+# `CARGO_TARGET_DIR` outside the checkout, so `target/debug/` is not
+# where the binary lands there (and locally it may hold a stale one).
+# `cargo run` resolves the same directory the build above used. A
+# missing or failing build is still a hard failure: `set -e` stops the
+# script, and each command substitution below aborts on a non-zero exit.
+# See https://doc.rust-lang.org/cargo/reference/build-cache.html
+recorder() {
+  ( cd "${REPO_ROOT}" &&
+    cargo run --locked --quiet --bin codetracer-miden-recorder -- "$@" )
+}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -73,7 +82,7 @@ assert_present() {
 # Top-level --help
 # ---------------------------------------------------------------------------
 
-TOP_HELP="$("${BIN}" --help)"
+TOP_HELP="$(recorder --help)"
 
 assert_absent "--format" "top-level --help" "${TOP_HELP}"
 assert_absent "CODETRACER_FORMAT" "top-level --help" "${TOP_HELP}"
@@ -85,7 +94,7 @@ assert_present "ct print" "top-level --help" "${TOP_HELP}"
 # `record` subcommand --help
 # ---------------------------------------------------------------------------
 
-RECORD_HELP="$("${BIN}" record --help)"
+RECORD_HELP="$(recorder record --help)"
 
 assert_absent "--format" "record --help" "${RECORD_HELP}"
 assert_absent "CODETRACER_FORMAT" "record --help" "${RECORD_HELP}"
@@ -95,7 +104,7 @@ assert_present "--out-dir" "record --help" "${RECORD_HELP}"
 # `contract` subcommand --help
 # ---------------------------------------------------------------------------
 
-CONTRACT_HELP="$("${BIN}" contract --help)"
+CONTRACT_HELP="$(recorder contract --help)"
 
 assert_absent "--format" "contract --help" "${CONTRACT_HELP}"
 assert_absent "CODETRACER_FORMAT" "contract --help" "${CONTRACT_HELP}"
@@ -105,7 +114,7 @@ assert_present "--out-dir" "contract --help" "${CONTRACT_HELP}"
 # `replay` subcommand --help
 # ---------------------------------------------------------------------------
 
-REPLAY_HELP="$("${BIN}" replay --help)"
+REPLAY_HELP="$(recorder replay --help)"
 
 assert_absent "--format" "replay --help" "${REPLAY_HELP}"
 assert_absent "CODETRACER_FORMAT" "replay --help" "${REPLAY_HELP}"
@@ -115,7 +124,7 @@ assert_present "--out-dir" "replay --help" "${REPLAY_HELP}"
 # --version output
 # ---------------------------------------------------------------------------
 
-VERSION_OUT="$("${BIN}" --version)"
+VERSION_OUT="$(recorder --version)"
 assert_present "codetracer-miden-recorder" "--version output" "${VERSION_OUT}"
 
 # ---------------------------------------------------------------------------
