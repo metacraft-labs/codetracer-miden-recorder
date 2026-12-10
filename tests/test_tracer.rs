@@ -7961,8 +7961,8 @@ fn test_mast_inlining_test_full_chain_recorded() {
 // ---- u64_stdlib_test.masm ------------------------------------------------
 
 /// A u64 result is recorded as one value, either a `BigInt` or a struct
-/// of its two felt limbs, not only as two unrelated felts.  The milestone
-/// allows either form; the test accepts both.
+/// of its two felt limbs, not only as two unrelated felts.  Either form
+/// is acceptable; the test accepts both.
 #[test]
 #[ignore = "u64 values are recorded only as their two separate felt limbs"]
 fn test_u64_stdlib_test_two_felt_representation() {
