@@ -470,22 +470,20 @@ impl MidenTracer {
         let mut current_bare_proc: String = String::new();
         let mut current_is_rust: bool = false;
         let mut corr_emitted: bool = false;
-        // The instruction that started the most recent step we emitted,
-        // identified by its op and the byte offset of its source span.
-        // When execution stays on the same line but runs this very
-        // instruction again AFTER having moved past it, a `repeat.N`
-        // body (or any other backwards branch into the same source
-        // line) has wrapped to a new iteration — without this signal the
-        // line-change dedup below would collapse every iteration into a
-        // single step event, which the GUI's step-over cannot navigate
-        // through.  The source span tells a loop-back apart from a later
-        // instruction with the same text on the same line (the second
-        // `push.0` of `push.0 push.1 push.0`).  Requiring
-        // `step_moved_past_first` keeps a lone instruction that runs
-        // back-to-back on one line (`repeat.4 add end`) in one step. See
-        // `test_control_flow_repeat_emits_step_per_iteration`.
-        let mut step_first_op: Option<(String, u32)> = None;
-        let mut step_moved_past_first: bool = false;
+        // The instructions the current step has run, each identified by
+        // its op and the byte offset of its source span.  When execution
+        // stays on the same line but runs one of them again, a loop body
+        // (`repeat.N` is unrolled, `while.true` branches back) has wrapped
+        // to a new iteration, and that iteration starts a new step --
+        // without this signal the line-change dedup below would collapse
+        // every iteration into a single step event, which the GUI's
+        // step-over cannot navigate through.  The source span tells a
+        // loop-back apart from a later instruction with the same text on
+        // the same line (the second `push.0` of `push.0 push.1 push.0`),
+        // and covers a one-instruction body (`add.3` alone on its line)
+        // and a whole loop on one line (`drop repeat.3 add.1 end`).  See
+        // `test_loop_bodies_record_one_step_per_iteration`.
+        let mut step_instrs: Vec<(String, u32)> = Vec::new();
         // Local slots of the current frame that a `loc_store.N` has
         // written. Only those are reported: an unwritten slot holds
         // whatever an earlier frame left at that address.
@@ -991,9 +989,7 @@ impl MidenTracer {
             let cur_loc = (step_path.clone(), step_line);
             let loc_changed = prev_loc.as_ref() != Some(&cur_loc);
             let this_instr = (op_str.to_string(), instr_start);
-            let iteration_wrap = !loc_changed
-                && step_moved_past_first
-                && step_first_op.as_ref() == Some(&this_instr);
+            let iteration_wrap = !loc_changed && step_instrs.contains(&this_instr);
             if loc_changed || iteration_wrap {
                 TraceWriter::register_step(
                     self.writer.as_writer_mut(),
@@ -1001,8 +997,7 @@ impl MidenTracer {
                     Line(step_line as i64),
                 );
                 prev_loc = Some(cur_loc);
-                step_first_op = Some(this_instr);
-                step_moved_past_first = false;
+                step_instrs.clear();
                 if !corr_emitted
                     && let Some((ref proc_t, ref boundary, ref key, ref show_val, ref var_name)) =
                         annotations.corr_recv
@@ -1019,9 +1014,8 @@ impl MidenTracer {
                     });
                     corr_emitted = true;
                 }
-            } else if step_first_op.as_ref() != Some(&this_instr) {
-                step_moved_past_first = true;
             }
+            step_instrs.push(this_instr);
 
             // -- Emit stack top values as variables --------------------------------------
             if completes_asmop {

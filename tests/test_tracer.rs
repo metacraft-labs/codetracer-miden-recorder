@@ -2408,14 +2408,14 @@ fn test_loop_iteration_test_via_ct_print_full() {
         sorted_functions,
         vec![
             "#exec::#main",
-            "#exec::repeat_three",
-            "#exec::while_three",
+            "#exec::repeat_four",
+            "#exec::while_four",
             "<toplevel>"
         ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(21), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(25), "steps; counts={counts}");
     // Includes the `<toplevel>` root frame `start` opens — see the note above.
     assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
     assert_eq!(
@@ -2425,9 +2425,9 @@ fn test_loop_iteration_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 21 step + 4 call_entry + 4 call_exit = 29.
+    // 25 step + 4 call_entry + 4 call_exit = 33.
     // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 29, "events.len()");
+    assert_eq!(events.len(), 33, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
@@ -2436,33 +2436,33 @@ fn test_loop_iteration_test_via_ct_print_full() {
             // the program runs — see the note above.
             "<toplevel>".to_string(),
             "#exec::#main".to_string(),
-            "#exec::repeat_three".to_string(),
-            "#exec::while_three".to_string(),
+            "#exec::repeat_four".to_string(),
+            "#exec::while_four".to_string(),
         ],
     );
     assert_eq!(
         observed_exit_sequence(&doc),
         vec![
-            "#exec::repeat_three".to_string(),
-            "#exec::while_three".to_string(),
+            "#exec::repeat_four".to_string(),
+            "#exec::while_four".to_string(),
             "#exec::#main".to_string(),
             // `<toplevel>` is the outermost frame, so LIFO closes it last — see the note above.
             "<toplevel>".to_string(),
         ],
     );
 
-    // ----- repeat.3 per-iteration steps -------------------------------
+    // ----- repeat.4 per-iteration steps -------------------------------
     let repeat_body_steps = events
         .iter()
         .filter(|e| e["kind"] == "step" && e["line"].as_i64() == Some(25))
         .count();
     assert_eq!(
-        repeat_body_steps, 3,
-        "repeat.3 single-line body must emit one step per iteration"
+        repeat_body_steps, 4,
+        "repeat.4 single-line body must emit one step per iteration"
     );
 
     // ----- while.true per-iteration steps -----------------------------
-    // Body lives at lines 35, 36, 37 -- 3 iterations * 3 lines = 9.
+    // Body lives at lines 35, 36, 37 -- 4 iterations * 3 lines = 12.
     let while_body_steps = events
         .iter()
         .filter(|e| {
@@ -2470,28 +2470,28 @@ fn test_loop_iteration_test_via_ct_print_full() {
         })
         .count();
     assert_eq!(
-        while_body_steps, 9,
-        "while.true 3-line body * 3 iterations = 9 step events",
+        while_body_steps, 12,
+        "while.true 3-line body * 4 iterations = 12 step events",
     );
 
     // ----- Final accumulator check ------------------------------------
-    // repeat_three accumulates 3 (from 0 + 1 + 1 + 1) into
+    // repeat_four accumulates 4 (from 0 + 1 + 1 + 1 + 1) into
     // local[0].  The step at line 27 (the `loc_load.0` exit of
-    // repeat_three) carries the value as `local[0]`.
+    // repeat_four) carries the value as `local[0]`.
     let local0_at_27 = first_var_in_step(&doc, "local[0]", |e| e["line"].as_i64() == Some(27));
     assert_eq!(
         local0_at_27,
-        Some(3),
-        "repeat_three.3 produces local[0]=3 on exit",
+        Some(4),
+        "repeat_four.4 produces local[0]=4 on exit",
     );
 
-    // while_three accumulates 3 into local[1] after counting 3
-    // iterations.  Line 39 = `loc_load.1` exit-of-while_three.
+    // while_four accumulates 4 into local[1] after counting 4
+    // iterations.  Line 39 = `loc_load.1` exit-of-while_four.
     let local1_at_39 = first_var_in_step(&doc, "local[1]", |e| e["line"].as_i64() == Some(39));
     assert_eq!(
         local1_at_39,
-        Some(3),
-        "while_three iterates 3 times -> local[1]=3 on exit",
+        Some(4),
+        "while_four iterates 4 times -> local[1]=4 on exit",
     );
 }
 
@@ -7474,7 +7474,7 @@ fn test_if_else_branch_test_both_arms_recorded() {
 // ---- loop_iteration_test.masm --------------------------------------------
 
 /// Each loop iteration produces its own step at every body line:
-/// `repeat.3` and a three-iteration `while.true` are not collapsed.
+/// `repeat.4` and a four-iteration `while.true` are not collapsed.
 #[test]
 fn test_loop_iteration_test_per_iteration_steps() {
     let Some((doc, _)) = record_and_dump_full(
@@ -7489,27 +7489,31 @@ fn test_loop_iteration_test_per_iteration_steps() {
             .filter(|s| s["line"].as_i64() == Some(line))
             .count()
     };
-    // repeat.3 body: line 25.  while.true body: lines 35, 36, 37.
+    // repeat.4 body: line 25.  while.true body: lines 35, 36, 37.
     assert_eq!(
-        count_at("#exec::repeat_three", 25),
-        3,
-        "repeat.3 body, per iteration"
+        count_at("#exec::repeat_four", 25),
+        4,
+        "repeat.4 body, per iteration"
     );
     for line in [35, 36, 37] {
         assert_eq!(
-            count_at("#exec::while_three", line),
-            3,
+            count_at("#exec::while_four", line),
+            4,
             "while.true body line {line}, per iteration"
         );
     }
-    // The while condition counts down 2, 1, 0 (`loc_load.0 push.0 neq`
-    // on line 37): the flag is 1, 1, then 0 to leave the loop.
-    let flags: Vec<i64> = steps_in(&doc, "#exec::while_three")
+    // The while condition counts down 3, 2, 1, 0 (`loc_load.0 push.0 neq`
+    // on line 37): the flag is 1, 1, 1, then 0 to leave the loop.
+    let flags: Vec<i64> = steps_in(&doc, "#exec::while_four")
         .iter()
         .filter(|s| s["line"].as_i64() == Some(37))
         .map(|s| final_top4(s)[0])
         .collect();
-    assert_eq!(flags, vec![1, 1, 0], "loop condition after each iteration");
+    assert_eq!(
+        flags,
+        vec![1, 1, 1, 0],
+        "loop condition after each iteration"
+    );
 }
 
 // ---- stack_manipulation_test.masm ----------------------------------------
@@ -8065,5 +8069,56 @@ fn test_advice_lookup_of_runtime_entry_is_recorded() {
     assert_eq!(
         io_texts(&doc, "advice_read"),
         ["advice_read offset=0 kind=adv_push count=4 values=[8, 7, 6, 5]"]
+    );
+}
+
+/// Every iteration of a loop body is a step of its own, whatever the
+/// body's layout: a one-instruction body on its own line (`add.3`), a
+/// one-line body of several instructions, and a whole `repeat` on one
+/// line.  Each step's after-state is that iteration's result.
+#[test]
+fn test_loop_bodies_record_one_step_per_iteration() {
+    let source = "begin\n    \
+                  push.0\n    \
+                  repeat.4\n        \
+                  add.3\n    \
+                  end\n    \
+                  push.4 push.1\n    \
+                  while.true\n        \
+                  sub.1 dup neq.0\n    \
+                  end\n    \
+                  drop repeat.3 add.1 end\n    \
+                  drop\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_loop_bodies_record_one_step_per_iteration",
+        "loop_bodies.masm",
+        source,
+    ) else {
+        return;
+    };
+    let tops = |line: i64| -> Vec<[i64; 4]> {
+        steps_in(&doc, "#exec::#main")
+            .into_iter()
+            .filter(|e| e["line"].as_i64() == Some(line))
+            .map(final_top4)
+            .collect()
+    };
+    assert_eq!(
+        tops(4),
+        [[3, 0, 0, 0], [6, 0, 0, 0], [9, 0, 0, 0], [12, 0, 0, 0]],
+        "repeat.4 with a one-instruction body"
+    );
+    assert_eq!(
+        tops(8),
+        [[1, 3, 12, 0], [1, 2, 12, 0], [1, 1, 12, 0], [0, 0, 12, 0]],
+        "while.true with a one-line body"
+    );
+    // `drop` and the first `add.1` share the line's first step; each
+    // later `add.1` iteration starts one more.
+    assert_eq!(
+        tops(10),
+        [[13, 0, 0, 0], [14, 0, 0, 0], [15, 0, 0, 0]],
+        "a whole repeat on one line"
     );
 }

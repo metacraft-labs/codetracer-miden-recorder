@@ -3,32 +3,32 @@
 # Exercises both `repeat.N` (statically-bounded loop) and
 # `while.true` (data-driven loop) so the recorder's per-iteration
 # step accounting can be validated independently from the
-# control-flow demo fixture.  The goal is to confirm that the
-# `step_first_op` revisit signal added in 8edaccd fires for both
-# loop kinds and produces exactly one step event per iteration of
-# any single-line body.
+# control-flow demo fixture.  Both loops run the same 4
+# iterations.  The recorder starts a new step when an instruction
+# the current step already ran runs again, so each loop must
+# produce exactly one step per iteration at each body line, for
+# both loop kinds.
 #
-# repeat_three: `repeat.3` body lives entirely on one source line
+# repeat_four:  `repeat.4` body lives entirely on one source line
 #               (`loc_load.0 push.1 add loc_store.0`) so without
 #               the revisit signal it would collapse to a single
-#               step event regardless of trip count.  After the
-#               fix the recorder must emit exactly 3 step events
-#               at that line.
-# while_three:  `while.true` body counts down from 3 to 0; the
-#               loop-condition refresh shares the same line as
-#               the body so the recorder must emit exactly 3
-#               step events for the loop body line as well.
+#               step event regardless of trip count.  The
+#               recorder must emit exactly 4 step events at that
+#               line.
+# while_four:   `while.true` body counts down from 4 to 0 over
+#               three body lines, the last refreshing the loop
+#               condition; each line gets exactly 4 step events.
 
-proc.repeat_three.1
+proc.repeat_four.1
     push.0 loc_store.0
-    repeat.3
+    repeat.4
         loc_load.0 push.1 add loc_store.0
     end
     loc_load.0
 end
 
-proc.while_three.2
-    push.3 loc_store.0
+proc.while_four.2
+    push.4 loc_store.0
     push.0 loc_store.1
     loc_load.0 push.0 neq
     while.true
@@ -43,10 +43,10 @@ begin
     # A leading `push.0` keeps `#main` as the first observed
     # asmop context so the recorder synthesises the main-call
     # frame; otherwise the begin-block dispatches straight into
-    # `repeat_three` and the recorder cannot disambiguate the
+    # `repeat_four` and the recorder cannot disambiguate the
     # leaf from `#main` (the static chain length is only 2).
     push.0
-    exec.repeat_three
-    exec.while_three
+    exec.repeat_four
+    exec.while_four
     drop drop drop
 end
