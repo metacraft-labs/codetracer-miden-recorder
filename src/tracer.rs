@@ -556,8 +556,19 @@ impl MidenTracer {
         // instruction, C the number of felts popped, and the values are
         // the operand-stack top after the read (Miden lands them
         // reversed).
-        let mut pending_advice_read: Option<String> = None;
+        //
+        // An advice-map lookup (`adv.push_mapval`, `adv.push_mapvaln`)
+        // surfaces the same way under the `advice_lookup` discriminator,
+        // with content `advice_lookup key=[k0, k1, k2, k3] count=C
+        // values=[v0, v1, ...]`: the key is the operand-stack top word
+        // the lookup used (top first, as the stack holds it) and the
+        // values are the map entry it found, in map order, which the
+        // instruction pushes onto the advice stack for later reads.  The
+        // map is the one the program's `# advice_map:` declarations
+        // give the advice provider.
+        let mut pending_advice_event: Option<(&'static str, String)> = None;
         let mut advice_offset: u64 = 0;
+        let advice_map = parse_advice_map(source_map.source_code());
 
         // The most recent operand-stack top (`stack[0]`) observed at a
         // processed asmop boundary.  When a callee returns, Miden's
@@ -693,12 +704,27 @@ impl MidenTracer {
                     );
                     advice_offset += u64::from(n);
                     if completed_by_first_cycle_path {
-                        pending_advice_read = Some(content);
+                        pending_advice_event = Some(("advice_read", content));
                     } else {
                         TraceWriter::register_special_event(
                             self.writer.as_writer_mut(),
                             EventLogKind::Read,
                             "advice_read",
+                            &content,
+                        );
+                    }
+                }
+                if is_advice_map_lookup(op_for_capture)
+                    && state.stack.len() >= 4
+                    && let Some(content) = advice_lookup_content(&state, &advice_map)
+                {
+                    if completed_by_first_cycle_path {
+                        pending_advice_event = Some(("advice_lookup", content));
+                    } else {
+                        TraceWriter::register_special_event(
+                            self.writer.as_writer_mut(),
+                            EventLogKind::Read,
+                            "advice_lookup",
                             &content,
                         );
                     }
@@ -1013,11 +1039,11 @@ impl MidenTracer {
             }
 
             // -- Drain pending advice-tape read ------------------------------------------
-            if let Some(content) = pending_advice_read.take() {
+            if let Some((tag, content)) = pending_advice_event.take() {
                 TraceWriter::register_special_event(
                     self.writer.as_writer_mut(),
                     EventLogKind::Read,
-                    "advice_read",
+                    tag,
                     &content,
                 );
             }
@@ -1506,6 +1532,44 @@ fn parse_adv_push_count(op: &str) -> Option<u32> {
 /// word of the operand stack).
 fn is_adv_loadw(op: &str) -> bool {
     op == "adv_loadw"
+}
+
+/// Returns true if the op string is an advice-map lookup, which pushes
+/// the map entry keyed by the operand-stack top word onto the advice
+/// stack.
+fn is_advice_map_lookup(op: &str) -> bool {
+    op == "adv.push_mapval" || op == "adv.push_mapvaln"
+}
+
+/// The `advice_lookup` event content for a lookup whose key is the
+/// operand-stack top word, or `None` when the program declares no map
+/// entry for that key (the VM then fails the lookup itself).
+fn advice_lookup_content(
+    state: &VmState,
+    advice_map: &[(miden_core::crypto::hash::RpoDigest, Vec<Felt>)],
+) -> Option<String> {
+    // The stack holds a Word's last element on top.
+    let key_elements: [Felt; 4] = [
+        state.stack[3],
+        state.stack[2],
+        state.stack[1],
+        state.stack[0],
+    ];
+    let key = miden_core::crypto::hash::RpoDigest::new(key_elements);
+    let (_, values) = advice_map.iter().find(|(k, _)| *k == key)?;
+    let key_text: Vec<String> = (0..4)
+        .map(|i| (state.stack[i].as_int() as i64).to_string())
+        .collect();
+    let value_text: Vec<String> = values
+        .iter()
+        .map(|v| (v.as_int() as i64).to_string())
+        .collect();
+    Some(format!(
+        "advice_lookup key=[{}] count={} values=[{}]",
+        key_text.join(", "),
+        values.len(),
+        value_text.join(", ")
+    ))
 }
 
 /// Returns true if the op string is a Word-level memory access: a load

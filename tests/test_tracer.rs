@@ -4801,6 +4801,10 @@ fn test_hash_primitives_test_via_ct_print_full() {
 ///         operand stack, per the io_operations.md note: "the
 ///         data will be d,c,b,a on your stack")
 ///     - `adv_loadw` -> [100, 90, 80, 70] (same reversal rule)
+///   * The advice-map lookup (`adv.push_mapval` on key [1, 2, 3, 4],
+///     declared with `# advice_map: 1 2 3 4 ; 500 600`) surfaces as
+///     an `advice_lookup` Read event with its key and entry, and the
+///     `adv_push.2` after it reads the entry's values [600, 500].
 ///   * The parser unit-test below verifies the parser
 ///     independently of the recorder runtime path.
 #[test]
@@ -4830,30 +4834,32 @@ fn test_advice_tape_test_via_ct_print_full() {
         vec![
             "#exec::#main",
             "#exec::loadw_op",
+            "#exec::map_lookup",
             "#exec::tape_reader",
             "<toplevel>"
         ],
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(8), "steps; counts={counts}");
-    // 3 calls: synthesised #main + tape_reader + loadw_op.
-    // Includes the `<toplevel>` root frame `start` opens — see the note above.
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    // 4 io_events: 3 adv_push reads inside tape_reader + 1
-    // adv_loadw inside loadw_op.  A regression that drops the
-    // event emission would push this to 0; an over-emission (e.g.
-    // firing on every cycle) would push it well above 4.
+    assert_eq!(counts["steps"].as_u64(), Some(13), "steps; counts={counts}");
+    // 4 calls: #main + tape_reader + loadw_op + map_lookup.
+    // Plus the `<toplevel>` root frame `start` opens — see the note above.
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    // 6 io_events: 3 adv_push reads inside tape_reader, 1 adv_loadw
+    // inside loadw_op, and the map lookup plus its adv_push.2 read in
+    // map_lookup.  A regression that drops the event emission would
+    // push this to 0; an over-emission (e.g. firing on every cycle)
+    // would push it well above 6.
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(4),
+        Some(6),
         "io_events; counts={counts}",
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 8 step + 4 call_entry + 4 call_exit + 4 io = 20.
-    // The extra call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
-    assert_eq!(events.len(), 20, "events.len()");
+    // 13 step + 5 call_entry + 5 call_exit + 6 io = 29.
+    // One call_entry/call_exit pair is the `<toplevel>` root frame `start` opens.
+    assert_eq!(events.len(), 29, "events.len()");
 
     assert_eq!(
         observed_call_sequence(&doc),
@@ -4864,6 +4870,7 @@ fn test_advice_tape_test_via_ct_print_full() {
             "#exec::#main".to_string(),
             "#exec::tape_reader".to_string(),
             "#exec::loadw_op".to_string(),
+            "#exec::map_lookup".to_string(),
         ],
     );
 
@@ -4873,9 +4880,9 @@ fn test_advice_tape_test_via_ct_print_full() {
     // advice-stack offset the read starts at (felts popped by the
     // earlier reads), the reading instruction, and the values read.
     let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
-    assert_eq!(io_events.len(), 4, "exactly 4 advice-tape io_events");
+    assert_eq!(io_events.len(), 6, "exactly 6 advice io_events");
 
-    // All four events are `EventLogKind::Read`.  Pinning catches a
+    // All six events are `EventLogKind::Read`.  Pinning catches a
     // future routing change to e.g. `Write`.
     for ev in &io_events {
         assert_eq!(
@@ -4912,11 +4919,26 @@ fn test_advice_tape_test_via_ct_print_full() {
         Some("advice_read offset=6 kind=adv_loadw count=4 values=[100, 90, 80, 70]"),
         "adv_loadw must lift the next four declared values reversed",
     );
+    // The map lookup records its key (top first) and the entry found,
+    // in map order; it pops nothing from the advice stack.
+    assert_eq!(
+        io_events[4]["text"].as_str(),
+        Some("advice_lookup key=[4, 3, 2, 1] count=2 values=[500, 600]"),
+        "adv.push_mapval must record its key and the map entry",
+    );
+    assert_eq!(io_events[4]["metadata"].as_str(), Some("advice_lookup"));
+    // adv_push.2 then reads the two felts the lookup pushed; the earlier
+    // reads popped 10 felts.
+    assert_eq!(
+        io_events[5]["text"].as_str(),
+        Some("advice_read offset=10 kind=adv_push count=2 values=[600, 500]"),
+        "adv_push.2 must read the looked-up entry",
+    );
 
     // ----- Each read belongs to the line that performed it -----------
-    // adv_push.1 (line 39), adv_push.1 (40), adv_push.4 (41) and
-    // adv_loadw (46): a multi-cycle read must not be attributed to the
-    // step of whatever line runs after it.
+    // adv_push.1 (line 39), adv_push.1 (40), adv_push.4 (41), adv_loadw
+    // (46), adv.push_mapval (59) and adv_push.2 (61): a multi-cycle read
+    // must not be attributed to the step of whatever line runs after it.
     let read_lines: Vec<i64> = io_events
         .iter()
         .map(|ev| {
@@ -4928,7 +4950,11 @@ fn test_advice_tape_test_via_ct_print_full() {
                 .expect("io event's step")
         })
         .collect();
-    assert_eq!(read_lines, vec![39, 40, 41, 46], "line of each advice read");
+    assert_eq!(
+        read_lines,
+        vec![39, 40, 41, 46, 59, 61],
+        "line of each advice read"
+    );
 
     // ----- Parser unit-test: declared values round-trip --------------
     // The recorder's `parse_advice_stack` consumes the header
@@ -7648,7 +7674,6 @@ fn test_merkle_tree_test_root_after_set_pinned() {
 /// `advice_read`) that capture the values read and the tape offset they
 /// were read from; an advice-map lookup is recorded as well.
 #[test]
-#[ignore = "the fixture performs no advice-map lookup, and the recorder records none"]
 fn test_advice_tape_test_advice_read_event_class() {
     let Some((doc, _)) = record_and_dump_full(
         "test_advice_tape_test_advice_read_event_class",
@@ -7668,23 +7693,37 @@ fn test_advice_tape_test_advice_read_event_class() {
         "every advice read is a Read event: {reads:?}"
     );
     // The tape is 10, 20, ..., 120: adv_push.1, adv_push.1, adv_push.4,
-    // adv_loadw read from offsets 0, 1, 2 and 6.
-    let values = ["[10]", "[20]", "[60, 50, 40, 30]", "[100, 90, 80, 70]"];
+    // adv_loadw read from offsets 0, 1, 2 and 6; the final adv_push.2
+    // reads the two felts the map lookup pushed, at offset 10.
+    let values = [
+        "[10]",
+        "[20]",
+        "[60, 50, 40, 30]",
+        "[100, 90, 80, 70]",
+        "[600, 500]",
+    ];
     assert_eq!(texts.len(), values.len(), "{texts:?}");
-    for ((text, value), offset) in texts.iter().zip(values).zip([0, 1, 2, 6]) {
+    for ((text, value), offset) in texts.iter().zip(values).zip([0, 1, 2, 6, 10]) {
         assert!(text.ends_with(&format!("values={value}")), "{text}");
         assert!(
             text.contains(&format!("offset={offset} ")),
             "advice read must record its tape offset {offset}: {text}"
         );
     }
-    let lookups = doc["events"]
+    let lookups: Vec<&serde_json::Value> = doc["events"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["kind"] == "io" && e["metadata"] == "advice_lookup")
-        .count();
-    assert_eq!(lookups, 1, "the advice-map lookup must be recorded");
+        .collect();
+    assert_eq!(lookups.len(), 1, "the advice-map lookup must be recorded");
+    assert_eq!(lookups[0]["io_kind"], "Read");
+    // Key [1, 2, 3, 4] (4 on top) maps to [500, 600].
+    assert_eq!(
+        lookups[0]["text"].as_str(),
+        Some("advice_lookup key=[4, 3, 2, 1] count=2 values=[500, 600]"),
+        "the lookup records its key and the value found"
+    );
 }
 
 // ---- assertion_error_codes_test.masm -------------------------------------

@@ -46,15 +46,33 @@ proc.loadw_op.0
     adv_loadw
 end
 
+# Advice-map lookup: `adv.push_mapval` finds the entry keyed by the top
+# operand-stack word and pushes its values onto the advice stack, where
+# `adv_push.2` reads them.  The key word [1, 2, 3, 4] has 4 on top.
+# The lookup surfaces as an `advice_lookup` Read event carrying the key
+# and the entry found.
+#
+# advice_map: 1 2 3 4 ; 500 600
+
+proc.map_lookup.0
+    push.1 push.2 push.3 push.4
+    adv.push_mapval
+    dropw
+    adv_push.2
+end
+
 begin
     # Leading push so #main is the first observed asmop context.
     push.0
     exec.tape_reader
     exec.loadw_op
+    exec.map_lookup
     # Drain everything: tape_reader leaves 6 felts on top
     # (1+1+4 from adv_push), loadw_op leaves 4 (the 4-felt
     # adv_loadw'd word -- padw + adv_loadw is net +0 since
-    # adv_loadw overwrites the padw zeros).  Plus the leading
-    # push.0 from #main.  6 + 4 + 1 = 11 felts to drop.
+    # adv_loadw overwrites the padw zeros), map_lookup leaves the 2
+    # looked-up felts.  Plus the leading push.0 from #main.
+    # 6 + 4 + 2 + 1 = 13 felts to drop.
     drop drop drop drop drop drop drop drop drop drop drop
+    drop drop
 end
