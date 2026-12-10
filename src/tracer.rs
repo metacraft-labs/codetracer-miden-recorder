@@ -193,7 +193,8 @@ pub struct MidenTracer {
     /// Miden "felt" type id (registered once).
     felt_type_id: Option<codetracer_trace_types::TypeId>,
     /// Miden "Word" type id -- a 4-felt compound value emitted as
-    /// `ValueRecord::Sequence` after every `mem_loadw` / `loc_loadw`.
+    /// `ValueRecord::Sequence` after every Word load or store
+    /// (`mem_loadw` / `loc_loadw` / `mem_storew` / `loc_storew`).
     word_type_id: Option<codetracer_trace_types::TypeId>,
 }
 
@@ -408,8 +409,7 @@ impl MidenTracer {
         tracer.felt_type_id = Some(felt_type_id);
 
         // Register the "Word" type -- the canonical 4-felt Miden
-        // compound value surfaced after every `mem_loadw` /
-        // `loc_loadw`.
+        // compound value surfaced after every Word load or store.
         let word_type_id =
             TraceWriter::ensure_type_id(tracer.writer.as_writer_mut(), TypeKind::Seq, "Word");
         tracer.word_type_id = Some(word_type_id);
@@ -529,8 +529,9 @@ impl MidenTracer {
         // navigable in the calltrace pane.
         let mut vm_error: Option<String> = None;
 
-        // A Word value loaded by a word-load asmop (`mem_loadw`,
-        // `loc_loadw`) and an advice-tape read (`adv_push.N`,
+        // A Word value loaded or stored by a Word memory asmop
+        // (`mem_loadw`, `loc_loadw`, `mem_storew`, `loc_storew`) and an
+        // advice-tape read (`adv_push.N`,
         // `adv_loadw`) are both harvested on the cycle that completes
         // the instruction, when the loaded or lifted felts are on top
         // of the operand stack.  A multi-cycle instruction completes
@@ -648,9 +649,15 @@ impl MidenTracer {
             // completion is handled here.
             let completed_by_first_cycle_path = !completes_deferred && asmop.cycle_idx() == 1;
 
-            // Word loads and advice-tape reads (see `pending_word`).
-            if completes_asmop && is_word_load(asmop.op()) && state.stack.len() >= 4 {
-                let word: Vec<i64> = (0..4).map(|i| state.stack[i].as_int() as i64).collect();
+            // Word loads and stores, RPO digests, and advice-tape reads
+            // (see `pending_word`).
+            if completes_asmop
+                && let Some(at) = recorded_word_position(asmop.op())
+                && state.stack.len() >= at + 4
+            {
+                let word: Vec<i64> = (at..at + 4)
+                    .map(|i| state.stack[i].as_int() as i64)
+                    .collect();
                 if completed_by_first_cycle_path {
                     pending_word = Some(word);
                 } else {
@@ -702,9 +709,9 @@ impl MidenTracer {
             // handled after its step is registered, further below.)
             if completes_asmop
                 && !completed_by_first_cycle_path
-                && let Some(slot) = parse_loc_store(asmop.op())
+                && let Some(slots) = parse_loc_store(asmop.op())
             {
-                active_locals.insert(slot);
+                active_locals.extend(slots);
                 emit_active_locals(
                     self.writer.as_writer_mut(),
                     &state,
@@ -1021,9 +1028,9 @@ impl MidenTracer {
             );
             if completes_asmop
                 && asmop.num_cycles() == 1
-                && let Some(slot) = parse_loc_store(op_str)
+                && let Some(slots) = parse_loc_store(op_str)
             {
-                active_locals.insert(slot);
+                active_locals.extend(slots);
                 emit_active_locals(
                     self.writer.as_writer_mut(),
                     &state,
@@ -1162,9 +1169,16 @@ fn emit_active_locals(
     }
 }
 
-fn parse_loc_store(op: &str) -> Option<u32> {
+/// The local slots a local store writes: `loc_store.N` writes slot N,
+/// `loc_storew.N` the four slots N..N+4 of the stored Word.
+fn parse_loc_store(op: &str) -> Option<std::ops::Range<u32>> {
+    if let Some(n) = op.strip_prefix("loc_storew.") {
+        let n = n.parse::<u32>().ok()?;
+        return Some(n..n.checked_add(4)?);
+    }
     op.strip_prefix("loc_store.")
         .and_then(|s| s.parse::<u32>().ok())
+        .map(|n| n..n + 1)
 }
 
 /// Parse `# advice_stack: V0, V1, V2, ...` declarations from a MASM
@@ -1488,19 +1502,36 @@ fn is_adv_loadw(op: &str) -> bool {
     op == "adv_loadw"
 }
 
-/// Returns true if the op string is a Word-level memory load
-/// (`mem_loadw`, `mem_loadw.<addr>`, `loc_loadw.<slot>`) -- the
-/// instruction that surfaces a 4-felt Word as the top of the
-/// operand stack.  After such an op, the top four stack felts are
-/// the canonical Miden Word value and the recorder surfaces them
-/// as a `ValueRecord::Sequence` (the Miden compound value
-/// analogous to a Cairo felt-word, a Move struct, or an EVM
-/// 256-bit word).
-fn is_word_load(op: &str) -> bool {
-    op == "mem_loadw"
-        || op.starts_with("mem_loadw.")
-        || op == "loc_loadw"
-        || op.starts_with("loc_loadw.")
+/// Returns true if the op string is a Word-level memory access: a load
+/// (`mem_loadw`, `mem_loadw.<addr>`, `loc_loadw.<slot>`), which leaves
+/// the loaded Word on top of the operand stack, or a store
+/// (`mem_storew`, `mem_storew.<addr>`, `loc_storew.<slot>`), which
+/// writes the top Word and leaves it there.  After such an op, the top
+/// four stack felts are the Word that was read or written, and the
+/// recorder surfaces them as a `ValueRecord::Sequence` (the Miden
+/// compound value analogous to a Cairo felt-word, a Move struct, or an
+/// EVM 256-bit word).
+fn is_word_access(op: &str) -> bool {
+    ["mem_loadw", "loc_loadw", "mem_storew", "loc_storew"]
+        .iter()
+        .any(|base| op == *base || op.strip_prefix(base).is_some_and(|r| r.starts_with('.')))
+}
+
+/// Where the Word an instruction produces sits on the operand stack
+/// once it completes, for the instructions whose result the recorder
+/// surfaces as a `word` value: Word memory accesses (see
+/// [`is_word_access`]) and the RPO hash instructions.  `hash` and
+/// `hmerge` leave their digest on top.  `hperm` leaves the whole
+/// 12-felt state, top first; RPO's digest is the state's
+/// `DIGEST_RANGE` (elements 4..8), the second word from the top, which
+/// stdlib's `squeeze_digest` (`dropw swapw dropw`) keeps.
+fn recorded_word_position(op: &str) -> Option<usize> {
+    match op {
+        "hash" | "hmerge" => Some(0),
+        "hperm" => Some(4),
+        _ if is_word_access(op) => Some(0),
+        _ => None,
+    }
 }
 
 /// Distinguishes the three Miden procedure-invocation forms:
@@ -1736,10 +1767,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_recorded_word_position() {
+        assert_eq!(recorded_word_position("hash"), Some(0));
+        assert_eq!(recorded_word_position("hmerge"), Some(0));
+        assert_eq!(recorded_word_position("hperm"), Some(4));
+        assert_eq!(recorded_word_position("mem_storew.100"), Some(0));
+        assert_eq!(recorded_word_position("loc_loadw.0"), Some(0));
+        assert_eq!(recorded_word_position("mem_store.100"), None);
+        assert_eq!(recorded_word_position("mem_storewx"), None);
+        assert_eq!(recorded_word_position("add"), None);
+    }
+
+    #[test]
     fn test_parse_loc_store() {
-        assert_eq!(parse_loc_store("loc_store.0"), Some(0));
-        assert_eq!(parse_loc_store("loc_store.3"), Some(3));
-        assert_eq!(parse_loc_store("loc_store.42"), Some(42));
+        assert_eq!(parse_loc_store("loc_store.0"), Some(0..1));
+        assert_eq!(parse_loc_store("loc_store.3"), Some(3..4));
+        assert_eq!(parse_loc_store("loc_store.42"), Some(42..43));
+        assert_eq!(parse_loc_store("loc_storew.4"), Some(4..8));
+        assert_eq!(parse_loc_store("loc_loadw.0"), None);
         assert_eq!(parse_loc_store("loc_load.0"), None);
         assert_eq!(parse_loc_store("push.10"), None);
         assert_eq!(parse_loc_store("add"), None);

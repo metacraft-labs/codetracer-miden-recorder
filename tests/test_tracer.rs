@@ -2801,14 +2801,15 @@ fn test_local_word_ops_test_via_ct_print_full() {
         ],
     );
 
-    // ----- Find the `word` Sequence value -----------------------------
-    // The loaded word belongs to the step of the line that loaded it:
-    // `loc_loadw.0` on line 18 inside `word_local`, not whatever line
-    // runs after the (multi-cycle) load finishes.
+    // ----- Find the `word` Sequence values ----------------------------
+    // Each Word access records its Word in the step of the line that
+    // performed it: the `loc_storew.0` on line 15 and the `loc_loadw.0`
+    // on line 18 inside `word_local`, not whatever line runs after the
+    // (multi-cycle) instruction finishes.
     let events = doc["events"].as_array().expect("events array");
-    let word_step = events
+    let word_steps: Vec<&serde_json::Value> = events
         .iter()
-        .find(|e| {
+        .filter(|e| {
             e["kind"] == "step"
                 && e["vars"]
                     .as_array()
@@ -2816,12 +2817,35 @@ fn test_local_word_ops_test_via_ct_print_full() {
                     .flatten()
                     .any(|v| v["varname"] == "word")
         })
-        .expect("expected exactly one step carrying a `word` variable");
+        .collect();
     assert_eq!(
-        (word_step["function"].as_str(), word_step["line"].as_i64()),
-        (Some("#exec::word_local"), Some(18)),
-        "the word must be recorded at the loc_loadw.0 line",
+        word_steps
+            .iter()
+            .map(|e| (e["function"].as_str(), e["line"].as_i64()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("#exec::word_local"), Some(15)),
+            (Some("#exec::word_local"), Some(18)),
+        ],
+        "the words must be recorded at the loc_storew.0 and loc_loadw.0 lines",
     );
+    let store_word: Vec<i64> = word_steps[0]["vars"]
+        .as_array()
+        .expect("vars array")
+        .iter()
+        .find(|v| v["varname"] == "word")
+        .expect("stored word var")["value"]["elements"]
+        .as_array()
+        .expect("Sequence.elements array")
+        .iter()
+        .map(|e| e["i"].as_i64().expect("Int.i"))
+        .collect();
+    assert_eq!(
+        store_word,
+        vec![40, 30, 20, 10],
+        "loc_storew.0 records the Word it writes, top of stack first",
+    );
+    let word_step = word_steps[1];
     let word_var = word_step["vars"]
         .as_array()
         .expect("vars array")
@@ -2854,11 +2878,11 @@ fn test_local_word_ops_test_via_ct_print_full() {
         "loc_loadw.0 round-trip preserves the stored word [40, 30, 20, 10]",
     );
 
-    // ----- Exactly one `word` value across the trace ------------------
-    // The fixture issues a single loc_storew/loc_loadw pair so
-    // the typed Word should appear exactly once.  Any duplicate
-    // surfacing is a recorder regression (the `pending_word`
-    // drain must not double-emit).
+    // ----- Exactly two `word` values across the trace -----------------
+    // The fixture issues a single loc_storew/loc_loadw pair, so the
+    // typed Word appears once per access.  Any duplicate surfacing is a
+    // recorder regression (the `pending_word` drain must not
+    // double-emit).
     let word_count = events
         .iter()
         .filter(|e| e["kind"] == "step")
@@ -2866,8 +2890,8 @@ fn test_local_word_ops_test_via_ct_print_full() {
         .filter(|v| v["varname"] == "word")
         .count();
     assert_eq!(
-        word_count, 1,
-        "exactly one `word` Sequence must be emitted across the whole trace",
+        word_count, 2,
+        "exactly two `word` Sequences must be emitted across the whole trace",
     );
 }
 
@@ -2986,6 +3010,51 @@ fn word_as_stack_top4(word: &[miden_crypto::Felt]) -> [i64; 4] {
     ]
 }
 
+/// Every `word` (Word Sequence) value of the trace, in step order, with
+/// the function of the step that carries it.
+fn word_values(doc: &serde_json::Value) -> Vec<(String, Vec<i64>)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| {
+            let f = e["function"].as_str().unwrap_or("?").to_string();
+            e["vars"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["varname"] == "word")
+                .map(move |v| {
+                    let elements = v["value"]["elements"]
+                        .as_array()
+                        .expect("word elements")
+                        .iter()
+                        .map(|x| x["i"].as_i64().expect("Int element"))
+                        .collect();
+                    (f.clone(), elements)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A copy of the trace with its `word` values removed, so the remaining
+/// values can be checked to be plain felt Ints.
+fn without_word_values(doc: &serde_json::Value) -> serde_json::Value {
+    let mut copy = doc.clone();
+    for ev in copy["events"]
+        .as_array_mut()
+        .expect("events array")
+        .iter_mut()
+    {
+        if let Some(vars) = ev["vars"].as_array_mut() {
+            vars.retain(|v| v["varname"] != "word");
+        }
+    }
+    copy
+}
+
 /// Reference post-op stack tops for `hash_primitives_test.masm`,
 /// computed with miden-crypto's RPO (not with the recorder):
 /// `hash` of the zero word, `hperm` of the all-zero 12-felt state
@@ -3004,6 +3073,19 @@ fn rpo_references_for_hash_fixture() -> ([i64; 4], [i64; 4], [i64; 4]) {
         word_as_stack_top4(&perm_top),
         word_as_stack_top4(merge.as_elements()),
     )
+}
+
+/// The digest of the fixture's `hperm` (a permutation of the all-zero
+/// state): RPO's digest is the state's `DIGEST_RANGE` word, which sits
+/// right under the top word of the stack after `hperm` -- the word
+/// stdlib's `squeeze_digest` (`dropw swapw dropw`) keeps.
+fn rpo_hperm_digest_reference() -> [i64; 4] {
+    use miden_crypto::ZERO;
+    use miden_crypto::hash::rpo::Rpo256;
+
+    let mut state = [ZERO; 12];
+    Rpo256::apply_permutation(&mut state);
+    word_as_stack_top4(&state[Rpo256::DIGEST_RANGE])
 }
 
 /// Locate the unique step at (`function_qualified`, `line`) and return
@@ -3701,52 +3783,20 @@ fn test_stdlib_imports_test_via_ct_print_full() {
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
     // `std::sys::truncate_stack` saves the top word with
-    // `loc_storew.0` and restores it with `loc_loadw.0`: that load is
-    // the trace's only Word value, the u64 result word [2, 0, 3, 8].
-    let words: Vec<(String, Vec<i64>)> = doc["events"]
-        .as_array()
-        .expect("events array")
-        .iter()
-        .filter(|e| e["kind"] == "step")
-        .flat_map(|e| {
-            let f = e["function"].as_str().unwrap_or("?").to_string();
-            e["vars"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|v| v["varname"] == "word")
-                .map(move |v| {
-                    let elements = v["value"]["elements"]
-                        .as_array()
-                        .expect("word elements")
-                        .iter()
-                        .map(|x| x["i"].as_i64().expect("Int element"))
-                        .collect();
-                    (f.clone(), elements)
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    // `loc_storew.0` and restores it with `loc_loadw.0`: that store and
+    // that load are the trace's only Word values, both the u64 result
+    // word [2, 0, 3, 8].
+    let words = word_values(&doc);
     assert_eq!(
         words,
-        vec![("std::sys::truncate_stack".to_string(), vec![2, 0, 3, 8])],
-        "the one Word value is truncate_stack's restored top word",
+        vec![("std::sys::truncate_stack".to_string(), vec![2, 0, 3, 8]); 2],
+        "the Word values are truncate_stack's saved and restored top word",
     );
     // Every other value is a felt Int (no typed-u64 ValueRecord
     // variant has landed); pinning Int explicitly makes a future
     // tagged-u64 surface a hard test failure rather than a silent
     // decode shape change.
-    let mut without_words = doc.clone();
-    for ev in without_words["events"]
-        .as_array_mut()
-        .expect("events array")
-        .iter_mut()
-    {
-        if let Some(vars) = ev["vars"].as_array_mut() {
-            vars.retain(|v| v["varname"] != "word");
-        }
-    }
-    assert_all_values_are_int(&without_words);
+    assert_all_values_are_int(&without_word_values(&doc));
 
     // ----- Function table: full module-qualified stdlib entries -------
     // The strict spec for this test: stdlib procedures appear
@@ -4513,16 +4563,20 @@ fn test_local_frame_decl_test_via_ct_print_full() {
 ///     rounds -- as a single Call/Return pair.  No per-round
 ///     call_entry / call_exit events leak through.
 ///   * `hperm` of the all-zero 12-felt state produces the
-///     canonical Poseidon2 permutation output; the top word of the
+///     canonical RPO permutation output; the top word of the
 ///     post-permutation rate (visible at line 44 in #main, the
 ///     post-hperm_op step) is pinned to the four felt elements
 ///     Miden's RPO implementation produces for the all-zero input.
 ///   * Each hash-op procedure surfaces as exactly ONE call_entry
 ///     / call_exit pair (the per-op aggregation).
 ///
-/// The reference values are captured directly from the recorder's
-/// observed Miden RPO output so a future RPO reference change
-/// (e.g. round-constant table update, capacity-init change) breaks
+///   * Each op's digest is recorded as a `word` Sequence: the top
+///     word for `hash` / `hmerge`, the `DIGEST_RANGE` word under it
+///     for `hperm`.
+///
+/// The reference values are computed with miden-crypto's `Rpo256`
+/// (see `rpo_references_for_hash_fixture`), so a recorder that
+/// samples the stack at the wrong cycle, or an RPO change, breaks
 /// this test loudly.
 #[test]
 fn test_hash_primitives_test_via_ct_print_full() {
@@ -4535,7 +4589,23 @@ fn test_hash_primitives_test_via_ct_print_full() {
 
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
-    assert_all_values_are_int(&doc);
+    // Each op's digest is recorded as a Word in its procedure's step:
+    // `hash` and `hmerge` leave it on top, `hperm` leaves the 12-felt
+    // state whose digest (RPO's `DIGEST_RANGE`) is the second word.
+    // Every other value is a felt Int.
+    let (hash_ref, _, hmerge_ref) = rpo_references_for_hash_fixture();
+    assert_eq!(
+        word_values(&doc),
+        vec![
+            ("#exec::hash_op".to_string(), hash_ref.to_vec()),
+            (
+                "#exec::hperm_op".to_string(),
+                rpo_hperm_digest_reference().to_vec()
+            ),
+            ("#exec::hmerge_op".to_string(), hmerge_ref.to_vec()),
+        ],
+    );
+    assert_all_values_are_int(&without_word_values(&doc));
 
     let functions: Vec<&str> = doc["functions"]
         .as_array()
@@ -6928,7 +6998,6 @@ fn test_boolean_predicates_test_bool_value_record() {
 /// Word-wide memory accesses are recorded as one Word value, both for
 /// the read (`mem_loadw`) and for the write (`mem_storew`).
 #[test]
-#[ignore = "only word loads are recorded as a Word; `mem_storew` records no Word value"]
 fn test_memory_word_ops_test_word_value_record() {
     let Some((doc, _)) = record_and_dump_full(
         "test_memory_word_ops_test_word_value_record",
@@ -6971,7 +7040,6 @@ fn test_memory_word_ops_test_word_value_record() {
 /// Word-wide local accesses name each local slot they touch:
 /// `loc_storew.0` writes `local[0]` through `local[3]`.
 #[test]
-#[ignore = "only single-felt `loc_store.N` marks a local slot; `loc_storew.N` records no `local[N]`"]
 fn test_local_word_ops_test_slot_indexed_metadata() {
     let Some((doc, _)) = record_and_dump_full(
         "test_local_word_ops_test_slot_indexed_metadata",
@@ -7152,7 +7220,6 @@ fn test_stack_manipulation_test_post_shuffle_snapshot() {
 /// Each hash op is one Call/Return pair, and its output digest is
 /// recorded as a 4-felt Word equal to the miden-crypto reference.
 #[test]
-#[ignore = "hash outputs are recorded as four separate stack felts, not as a Word value"]
 fn test_hash_primitives_test_rpo_digest_pinned() {
     let Some((doc, _)) = record_and_dump_full(
         "test_hash_primitives_test_rpo_digest_pinned",
@@ -7161,12 +7228,15 @@ fn test_hash_primitives_test_rpo_digest_pinned() {
         return;
     };
     let calls = observed_call_sequence(&doc);
-    for (f, line, reference) in {
+    // (procedure, line, top word after the op, digest).  `hash` and
+    // `hmerge` leave their digest on top; `hperm` leaves the whole
+    // 12-felt state, whose digest is the second word.
+    for (f, line, top, reference) in {
         let (h, p, m) = rpo_references_for_hash_fixture();
         [
-            ("#exec::hash_op", 39, h),
-            ("#exec::hperm_op", 44, p),
-            ("#exec::hmerge_op", 49, m),
+            ("#exec::hash_op", 39, h, h),
+            ("#exec::hperm_op", 44, p, rpo_hperm_digest_reference()),
+            ("#exec::hmerge_op", 49, m, m),
         ]
     } {
         assert_eq!(
@@ -7175,7 +7245,7 @@ fn test_hash_primitives_test_rpo_digest_pinned() {
             "{f}: one call_entry for the whole op (RPO rounds aggregated)"
         );
         let step = the_step(&doc, f, line);
-        assert_eq!(final_top4(step), reference, "{f}: digest on the stack");
+        assert_eq!(final_top4(step), top, "{f}: top word after the op");
         let word = var_samples(step, "word")
             .last()
             .copied()
@@ -7236,7 +7306,8 @@ fn test_merkle_tree_test_root_after_set_pinned() {
         "mtree_get must surface leaf 1"
     );
 
-    // The root after mtree_set, read back with mem_loadw.100 in #main.
+    // The root after mtree_set, stored with mem_storew.100 and read back
+    // with mem_loadw.100 in #main.
     let words: Vec<Vec<i64>> = steps_in(&doc, "#exec::#main")
         .iter()
         .flat_map(|s| var_samples(s, "word"))
@@ -7249,7 +7320,7 @@ fn test_merkle_tree_test_root_after_set_pinned() {
                 .collect()
         })
         .collect();
-    assert_eq!(words, vec![root_after.to_vec()], "root after mtree_set");
+    assert_eq!(words, vec![root_after.to_vec(); 2], "root after mtree_set");
 
     // Each op's call_entry carries depth, index and the whole root.
     for (f, index) in [("#exec::mtree_get_op", 1), ("#exec::mtree_set_op", 3)] {
