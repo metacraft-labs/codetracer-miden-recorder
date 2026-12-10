@@ -783,11 +783,9 @@ impl MidenTracer {
             let bare_ctx = bare_proc_name(&context_name).to_string();
 
             // -- Resolve source location -------------------------------------------------
-            let mut instr_start: u32 = 0;
-            let masm_line = if let Some(loc) = asm_ref.location() {
+            let (masm_line, instr_start) = if let Some(loc) = asm_ref.location() {
                 let start_byte: u32 = loc.start.into();
-                instr_start = start_byte;
-                source_map.byte_to_line(start_byte)
+                (source_map.byte_to_line(start_byte), start_byte)
             } else {
                 // No location info — skip.
                 continue;

@@ -178,10 +178,8 @@ where
                     proc_stack.push(name.clone());
                 }
             }
-            TraceLowLevelEvent::Return(_) => {
-                if proc_stack.len() > 1 {
-                    proc_stack.pop();
-                }
+            TraceLowLevelEvent::Return(_) if proc_stack.len() > 1 => {
+                proc_stack.pop();
             }
             _ => {}
         }
