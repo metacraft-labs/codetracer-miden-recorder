@@ -207,3 +207,25 @@ fn test_rust_source_resolver_missing() {
         "resolver should return None for missing files"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 7: MultiSourceMap — contains reports every added file, and only those
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_multi_source_map_contains_added_files() {
+    let mut msm = MultiSourceMap::new();
+    msm.add_file(
+        "/project/src/main.rs",
+        Path::new("/project/src/main.rs"),
+        "fn main() {}\n",
+    );
+    msm.add_file("lib", Path::new("/project/src/lib.rs"), "pub fn f() {}\n");
+
+    assert!(msm.contains("/project/src/main.rs"));
+    assert!(msm.contains("lib"), "files are looked up by their URI");
+    assert!(
+        !msm.contains("/project/src/lib.rs"),
+        "a file's path is not its URI"
+    );
+}
