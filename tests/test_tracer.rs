@@ -8304,3 +8304,194 @@ fn test_inlined_callee_frames_close_before_their_callers() {
         ]
     );
 }
+
+/// A `# @corr_recv <proc> <boundary> <key> <show> <var>` annotation
+/// marks where a value from another recording enters this one: the
+/// trace carries exactly one `recv` correlation marker, on the first
+/// step of `<proc>`, however many steps other procedures ran before it
+/// and however often `<proc>` runs.
+#[test]
+fn test_corr_recv_marker_on_first_step_of_annotated_procedure() {
+    let Some(ct_print) =
+        ct_print_or_skip("test_corr_recv_marker_on_first_step_of_annotated_procedure")
+    else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rs_path = tmp.path().join("lib.rs");
+    std::fs::write(
+        &rs_path,
+        "fn main() {\n    let a = 1;\n    receive();\n    receive();\n}\n\
+         fn receive() {\n    let x = 2;\n    let y = 3;\n}\n",
+    )
+    .expect("write Rust source");
+    let masm = format!(
+        "# @file rs={}\n\
+         # @fn receive rs:6 receive\n\
+         # @corr_recv receive chan_7 key_42 show_9 incoming\n\
+         proc.receive\n    \
+         push.2 # @src rs:7\n    \
+         drop # @src rs:8\n\
+         end\n\
+         \n\
+         begin\n    \
+         push.1 # @src rs:2\n    \
+         drop # @src rs:3\n    \
+         exec.receive\n    \
+         push.4 # @src rs:4\n    \
+         drop # @src rs:4\n    \
+         exec.receive\n\
+         end\n",
+        rs_path.display()
+    );
+    let src = tmp.path().join("corr_recv.masm");
+    std::fs::write(&src, masm).expect("write MASM source");
+    let out_dir = tmp.path().join("traces");
+    codetracer_miden_recorder::recorder::record(&src, &out_dir).expect("record should succeed");
+    let ct_file = std::fs::read_dir(&out_dir)
+        .expect("read out_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "ct"))
+        .expect(".ct container");
+
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = Command::new(&ct_print)
+            .args(args)
+            .arg(&ct_file)
+            .output()
+            .expect("run ct-print");
+        assert!(
+            output.status.success(),
+            "ct-print {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("ct-print JSON")
+    };
+    let markers = run(&["--markers", "--json-out"]);
+    let doc = run(&["--full", "--strip-paths"]);
+
+    let markers = markers.as_array().expect("marker array");
+    assert_eq!(markers.len(), 1, "exactly one marker: {markers:?}");
+    let payload = &markers[0]["correlation_marker"];
+    assert_eq!(payload["direction"], "recv", "{payload}");
+    assert_eq!(payload["boundary_id"], "chan_7", "{payload}");
+    assert_eq!(payload["key_value"], "key_42", "{payload}");
+
+    let first_receive_step = doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .find(|e| e["kind"] == "step" && e["function"] == "receive")
+        .expect("a step in receive");
+    assert_eq!(first_receive_step["line"], 7, "{first_receive_step}");
+    assert_eq!(
+        markers[0]["step_id"], first_receive_step["step_index"],
+        "the marker sits on receive's first step: {first_receive_step}"
+    );
+}
+
+/// A procedure's frame reports only the local slots it has written
+/// itself.  When control passes straight from one procedure to a
+/// sibling at the same depth (`exec.first exec.second` with nothing in
+/// between), the sibling's frame occupies the same addresses, but the
+/// slot `first` wrote is not `second`'s until `second` stores to it.
+#[test]
+fn test_sibling_frame_does_not_inherit_written_locals() {
+    let source = "proc.first.1\n    \
+                  push.5 loc_store.0\n\
+                  end\n\
+                  \n\
+                  proc.second.1\n    \
+                  push.9\n    \
+                  push.7 loc_store.0\n    \
+                  drop\n\
+                  end\n\
+                  \n\
+                  begin\n    \
+                  exec.first\n    \
+                  exec.second\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_sibling_frame_does_not_inherit_written_locals",
+        "sibling_locals.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        local_samples_on_line(&doc, "first", 2).get("local[0]"),
+        Some(&vec![5]),
+        "first reports the slot it wrote"
+    );
+    assert!(
+        local_samples_on_line(&doc, "second", 6).is_empty(),
+        "second has written no slot yet on line 6"
+    );
+    assert_eq!(
+        local_samples_on_line(&doc, "second", 7).get("local[0]"),
+        Some(&vec![7]),
+        "second's slot is reported once second stores to it"
+    );
+}
+
+/// Once the program writes the advice map at run time (`adv.insert_*`),
+/// the recorder no longer knows what a lookup finds, even for a key the
+/// source declared: the lookup is recorded with its key and
+/// `values=unknown`, not with the declared (now overwritten) entry.
+#[test]
+fn test_advice_lookup_after_runtime_insert_over_declared_key_is_unknown() {
+    let source = "# advice_map: 11 12 13 14 ; 1 2 3 4\n\
+                  begin\n    \
+                  push.5.6.7.8 mem_storew.0 dropw\n    \
+                  push.4 push.0 push.11.12.13.14\n    \
+                  adv.insert_mem\n    \
+                  adv.push_mapval\n    \
+                  dropw drop drop\n    \
+                  adv_push.4\n    \
+                  dropw\n\
+                  end\n";
+    let Some(doc) = record_source_and_dump(
+        "test_advice_lookup_after_runtime_insert_over_declared_key_is_unknown",
+        "advice_overwritten_key.masm",
+        source,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        io_texts(&doc, "advice_lookup"),
+        ["advice_lookup key=[14, 13, 12, 11] values=unknown"]
+    );
+    assert_eq!(
+        io_texts(&doc, "advice_read"),
+        ["advice_read offset=0 kind=adv_push count=4 values=[8, 7, 6, 5]"],
+        "the program reads the entry it inserted, not the declared one"
+    );
+}
+
+/// A fast subset of
+/// `test_multi_cycle_push_after_inserted_cycles_samples_after_state`:
+/// three placements (4, 22 and 48 `dup`s before it) at which the processor
+/// runs inserted `RESPAN`/padding `NOOP` cycles inside a word push.  The
+/// push's step must still show the pushed word, sampled after the push
+/// has finished.
+#[test]
+fn test_word_push_split_by_inserted_cycles_samples_after_state() {
+    let push = "push.0x0a000000000000000b000000000000000c000000000000000d00000000000000";
+    for k in [4usize, 22, 48] {
+        let dups = vec!["dup"; k].join(" ");
+        let source = format!("begin\n    push.5\n    {dups}\n    {push}\n    dropw\nend\n");
+        let Some(doc) = record_source_and_dump(
+            "test_word_push_split_by_inserted_cycles_samples_after_state",
+            "inserted_cycles_fast.masm",
+            &source,
+        ) else {
+            return;
+        };
+        assert_eq!(
+            final_top4(the_step(&doc, "#exec::#main", 4)),
+            [13, 12, 11, 10],
+            "{k} dups then the word push"
+        );
+    }
+}
