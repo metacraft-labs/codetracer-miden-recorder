@@ -8468,3 +8468,30 @@ fn test_advice_lookup_after_runtime_insert_over_declared_key_is_unknown() {
         "the program reads the entry it inserted, not the declared one"
     );
 }
+
+/// A fast subset of
+/// `test_multi_cycle_push_after_inserted_cycles_samples_after_state`:
+/// three placements (4, 22 and 48 `dup`s before it) at which the processor
+/// runs inserted `RESPAN`/padding `NOOP` cycles inside a word push.  The
+/// push's step must still show the pushed word, sampled after the push
+/// has finished.
+#[test]
+fn test_word_push_split_by_inserted_cycles_samples_after_state() {
+    let push = "push.0x0a000000000000000b000000000000000c000000000000000d00000000000000";
+    for k in [4usize, 22, 48] {
+        let dups = vec!["dup"; k].join(" ");
+        let source = format!("begin\n    push.5\n    {dups}\n    {push}\n    dropw\nend\n");
+        let Some(doc) = record_source_and_dump(
+            "test_word_push_split_by_inserted_cycles_samples_after_state",
+            "inserted_cycles_fast.masm",
+            &source,
+        ) else {
+            return;
+        };
+        assert_eq!(
+            final_top4(the_step(&doc, "#exec::#main", 4)),
+            [13, 12, 11, 10],
+            "{k} dups then the word push"
+        );
+    }
+}
