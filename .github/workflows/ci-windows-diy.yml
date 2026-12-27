@@ -35,7 +35,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [[self-hosted, windows, x64], [self-hosted, windows, arm64]]
+        # Windows ARM64 joins once codetracer's Windows bootstrap ships an LDC for arm64.
+        runner: [[self-hosted, windows, x64]]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
