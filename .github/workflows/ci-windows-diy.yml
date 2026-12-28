@@ -41,14 +41,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env (windows-diy flavor)
         # setup-dev-env clones the siblings listed below at the
         # workspace-lock-pinned revisions before materialising the env.
@@ -59,7 +51,6 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: windows-diy
-          gh-token: ${{ steps.app-token.outputs.token }}
           siblings: |
             codetracer
             codetracer-trace-format
