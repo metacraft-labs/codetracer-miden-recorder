@@ -1670,6 +1670,126 @@ impl CallKind {
     }
 }
 
+/// Whitespace-separated MASM tokens with comments removed.
+///
+/// In miden-assembly 0.14 a `#` starts a comment through the end of the
+/// line, including a `#!` documentation comment. `#` inside a quoted
+/// identifier or string (`"..."`) is ordinary text; a quoted span may
+/// contain spaces and escaped quotes. Unclosed quotes consume the rest
+/// of the line and do not panic.
+fn masm_tokens(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    b'\n' => break,
+                    _ => i += 1,
+                }
+            }
+            tokens.push(&source[start..i]);
+            continue;
+        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'#' {
+            i += 1;
+        }
+        tokens.push(&source[start..i]);
+    }
+    tokens
+}
+
+/// True when `tok` opens a block that 0.14 closes with `end`.
+fn masm_opens_block(tok: &str) -> bool {
+    tok == "begin"
+        || tok.starts_with("proc.")
+        || tok.starts_with("export.")
+        || tok.starts_with("if.")
+        || tok.starts_with("while.")
+        || tok.starts_with("repeat.")
+}
+
+/// Bare procedure name declared by `proc.NAME`, `export.NAME`, or `begin`.
+fn masm_declared_proc_name(tok: &str) -> Option<&str> {
+    if tok == "begin" {
+        return Some("#main");
+    }
+    let rest = tok
+        .strip_prefix("proc.")
+        .or_else(|| tok.strip_prefix("export."))?;
+    let name = rest.split('.').next().unwrap_or(rest);
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Walk MASM tokens, tracking block depth so `end` closes a procedure
+/// only at that procedure's own depth. `visit` receives the procedure
+/// that currently owns the token (`None` at module level) and the token.
+/// Unbalanced `end` tokens are ignored.
+fn walk_masm_tokens<'a>(source: &'a str, mut visit: impl FnMut(Option<&str>, &'a str)) {
+    let mut depth: usize = 0;
+    let mut current: Option<String> = None;
+    for tok in masm_tokens(source) {
+        if depth == 0 {
+            if let Some(name) = masm_declared_proc_name(tok) {
+                current = Some(name.to_string());
+                depth = 1;
+                visit(current.as_deref(), tok);
+            } else {
+                visit(None, tok);
+            }
+            continue;
+        }
+        if masm_opens_block(tok) {
+            depth = depth.saturating_add(1);
+            visit(current.as_deref(), tok);
+            continue;
+        }
+        if tok == "end" {
+            visit(current.as_deref(), tok);
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                current = None;
+            }
+            continue;
+        }
+        visit(current.as_deref(), tok);
+    }
+}
+
+fn call_from_token(tok: &str) -> Option<(CallKind, &str)> {
+    if let Some(c) = tok.strip_prefix("syscall.") {
+        Some((CallKind::SysCall, c))
+    } else if let Some(c) = tok.strip_prefix("call.") {
+        Some((CallKind::Call, c))
+    } else {
+        tok.strip_prefix("exec.").map(|c| (CallKind::Exec, c))
+    }
+}
+
 /// Static parse of (caller -> callee -> CallKind) from MASM source.
 /// Public for direct testing of the kind-detection logic
 /// independently of the recorder's runtime path -- the runtime
@@ -1679,46 +1799,22 @@ impl CallKind {
 /// metadata onto the runtime call sequence.
 pub fn parse_call_kinds(source: &str) -> HashMap<String, HashMap<String, CallKind>> {
     let mut graph: HashMap<String, HashMap<String, CallKind>> = HashMap::new();
-    let mut current: Option<String> = None;
-    for line in source.lines() {
-        let trimmed = line.trim();
-        let code = match trimmed.find('#') {
-            Some(idx) => &trimmed[..idx],
-            None => trimmed,
-        };
-        let code = code.trim();
-        if code.is_empty() {
-            continue;
+    walk_masm_tokens(source, |current, tok| {
+        if let Some(name) = masm_declared_proc_name(tok)
+            && current == Some(name)
+        {
+            graph.entry(name.to_string()).or_default();
         }
-        if code.starts_with("proc.") || code.starts_with("export.") {
-            if let Some(name) = code.split('.').nth(1) {
-                current = Some(name.to_string());
-                graph.entry(name.to_string()).or_default();
-            }
-        } else if code == "begin" {
-            current = Some("#main".to_string());
-            graph.entry("#main".to_string()).or_default();
-        } else if code == "end" {
-            current = None;
-        } else if let Some(parent) = current.as_ref() {
-            for tok in code.split_whitespace() {
-                let kinded = if let Some(c) = tok.strip_prefix("syscall.") {
-                    Some((CallKind::SysCall, c))
-                } else if let Some(c) = tok.strip_prefix("call.") {
-                    Some((CallKind::Call, c))
-                } else {
-                    tok.strip_prefix("exec.").map(|c| (CallKind::Exec, c))
-                };
-                if let Some((kind, callee)) = kinded {
-                    let bare = callee.rsplit("::").next().unwrap_or(callee);
-                    graph
-                        .get_mut(parent)
-                        .unwrap()
-                        .insert(bare.to_string(), kind);
-                }
-            }
+        if let Some(parent) = current
+            && let Some((kind, callee)) = call_from_token(tok)
+        {
+            let bare = callee.rsplit("::").next().unwrap_or(callee);
+            graph
+                .entry(parent.to_string())
+                .or_default()
+                .insert(bare.to_string(), kind);
         }
-    }
+    });
     graph
 }
 
@@ -1728,19 +1824,19 @@ pub fn parse_call_kinds(source: &str) -> HashMap<String, HashMap<String, CallKin
 /// Handles declarations like `proc.name.N` where N is the number of locals.
 fn parse_proc_locals(source: &str) -> HashMap<String, u16> {
     let mut result = HashMap::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("proc.") || trimmed.starts_with("export.") {
-            // Format: proc.name.N or export.name.N
-            let parts: Vec<&str> = trimmed.split('.').collect();
-            if parts.len() >= 3 {
-                let name = parts[1];
-                if let Ok(num_locals) = parts[2].parse::<u16>() {
-                    result.insert(name.to_string(), num_locals);
-                }
+    walk_masm_tokens(source, |_current, tok| {
+        if !(tok.starts_with("proc.") || tok.starts_with("export.")) {
+            return;
+        }
+        // Format: proc.name.N or export.name.N
+        let parts: Vec<&str> = tok.split('.').collect();
+        if parts.len() >= 3 {
+            let name = parts[1];
+            if let Ok(num_locals) = parts[2].parse::<u16>() {
+                result.insert(name.to_string(), num_locals);
             }
         }
-    }
+    });
     result
 }
 
@@ -1762,49 +1858,22 @@ fn parse_proc_locals(source: &str) -> HashMap<String, u16> {
 /// before looking up.
 fn parse_call_graph(source: &str) -> HashMap<String, HashSet<String>> {
     let mut graph: HashMap<String, HashSet<String>> = HashMap::new();
-    // Tracks the currently-open procedure body.  `#main` is the implicit
-    // body of the `begin ... end` block (matches the runtime's
-    // `#exec::#main` context name minus the prefix).
-    let mut current: Option<String> = None;
-    for line in source.lines() {
-        let trimmed = line.trim();
-        // Strip a trailing comment so `exec.foo # comment` still parses.
-        let code = match trimmed.find('#') {
-            Some(idx) => &trimmed[..idx],
-            None => trimmed,
-        };
-        let code = code.trim();
-        if code.is_empty() {
-            continue;
+    walk_masm_tokens(source, |current, tok| {
+        if let Some(name) = masm_declared_proc_name(tok)
+            && current == Some(name)
+        {
+            graph.entry(name.to_string()).or_default();
         }
-        if code.starts_with("proc.") || code.starts_with("export.") {
-            // Format: proc.name.N or export.name.N
-            if let Some(name) = code.split('.').nth(1) {
-                current = Some(name.to_string());
-                graph.entry(name.to_string()).or_default();
-            }
-        } else if code == "begin" {
-            current = Some("#main".to_string());
-            graph.entry("#main".to_string()).or_default();
-        } else if code == "end" {
-            current = None;
-        } else if let Some(parent) = current.as_ref() {
-            // Tokenise on whitespace and look for `exec.X`, `call.X` or
-            // `syscall.X`.  Each token may be followed by `::path::name`
-            // for namespaced calls — keep just the final segment which
-            // is what the runtime surfaces as the bare context name.
-            for tok in code.split_whitespace() {
-                let callee = tok
-                    .strip_prefix("exec.")
-                    .or_else(|| tok.strip_prefix("call."))
-                    .or_else(|| tok.strip_prefix("syscall."));
-                if let Some(callee) = callee {
-                    let bare = callee.rsplit("::").next().unwrap_or(callee);
-                    graph.get_mut(parent).unwrap().insert(bare.to_string());
-                }
-            }
+        if let Some(parent) = current
+            && let Some((_, callee)) = call_from_token(tok)
+        {
+            let bare = callee.rsplit("::").next().unwrap_or(callee);
+            graph
+                .entry(parent.to_string())
+                .or_default()
+                .insert(bare.to_string());
         }
-    }
+    });
     graph
 }
 
