@@ -28,9 +28,6 @@ on:
         required: false
         default: ''
 
-  repository_dispatch:
-    types: [cross-repo-test]
-
 # Cancel superseded PR runs only: a new push to a PR makes its previous run
 # moot, and stale runs otherwise hold scarce self-hosted runners. Every other
 # event (mainline push, merge_group, tag, dispatch, schedule) gets a group
@@ -45,32 +42,21 @@ jobs:
     runs-on: [self-hosted, nixos]
 
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup dev env
         # Installs nix and clones the cross-repo siblings adjacent to this
-        # checkout at workspace-lock-pinned revisions. workflow_dispatch /
-        # repository_dispatch ref inputs override the locked revision for
+        # checkout at workspace-lock-pinned revisions. workflow_dispatch
+        # ref inputs override the locked revision for
         # codetracer + the extension (empty => lock). nix-blockchain-development
         # is cloned bare (no override) for the recorder_exec mcl-blockchain
         # flake override patched in below.
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          # Re-mints the job's Nix GitHub credential before the one-hour
-          # App token expires (setup-dev-env's credential broker).
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # No token: every sibling it clones, and every submodule of them,
+          # is public.
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           # Read the private cache only: without `attic-cache` nothing is
@@ -78,8 +64,8 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
           siblings: |
-            codetracer=${{ github.event.inputs.codetracer_ref || github.event.client_payload.codetracer_ref }}
-            codetracer-vscode-extension=${{ github.event.inputs.vscode_extension_ref || github.event.client_payload.vscode_extension_ref }}
+            codetracer=${{ github.event.inputs.codetracer_ref }}
+            codetracer-vscode-extension=${{ github.event.inputs.vscode_extension_ref }}
             codetracer-trace-format
             codetracer-trace-format-nim
             nix-blockchain-development
@@ -96,6 +82,36 @@ jobs:
           DEST="$GITHUB_WORKSPACE/../codetracer/libs/codetracer-trace-format"
           rm -rf "$DEST"
           cp -a "$SRC" "$DEST"
+
+      - name: Fetch codetracer's private build input
+        # codetracer's build reads codetracer-native-recorder, a private
+        # repository. This step puts the revision codetracer's flake.lock names
+        # in the store, with a token that reads only that repository and is
+        # revoked when the step ends. It fetches from that repository only and
+        # fails when the lock names another source. The build below finds the
+        # source in the store and runs without a token. A `codetracer_ref` whose
+        # packages need another private input fails in the build, which names it.
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-recorder
+          run: |
+            cd "$GITHUB_WORKSPACE/../codetracer"
+            nix eval --impure --raw --expr '
+              let
+                lock = builtins.fromJSON (builtins.readFile ./flake.lock);
+                locked = lock.nodes.codetracer-native-recorder.locked;
+                want = {
+                  type = "github";
+                  owner = "metacraft-labs";
+                  repo = "codetracer-native-recorder";
+                };
+              in
+              if builtins.intersectAttrs (want // { host = null; dir = null; }) locked == want then
+                "${builtins.fetchTree (want // { inherit (locked) lastModified rev narHash; })}"
+              else
+                throw "flake.lock names another source for codetracer-native-recorder"'
 
       - name: Build codetracer
         run: |
@@ -114,8 +130,8 @@ jobs:
           # entry, so the cached narHash gets replaced by what
           # upstream currently serves.
           REFRESH="--refresh"
-          nix build $SUBST_OVERRIDE $REFRESH -L ".?submodules=1#codetracer" $OVERRIDE -o result-ct
-          nix build $SUBST_OVERRIDE -L ".?submodules=1#db-backend" $OVERRIDE -o result-db
+          nix build $SUBST_OVERRIDE $REFRESH ".?submodules=1#codetracer" $OVERRIDE -o result-ct
+          nix build $SUBST_OVERRIDE ".?submodules=1#db-backend" $OVERRIDE -o result-db
           # Merge both outputs into a single bin directory so the extension
           # can find both ct and db-backend via a single runnablePath.
           mkdir -p combined-bin
