@@ -60,6 +60,8 @@ jobs:
           - os: windows
             arch: arm64
             runner: [self-hosted, windows, arm64]
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
